@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <title>PIXEL_VAULT.exe</title>
+    <meta name="description" content="Old-school Telegram photo gallery. Click to flip. Double-click for fullscreen." />
+    <link rel="stylesheet" href="/static/css/main.css?v=20261205f" />
+    <style>
+      /* Spacer for fixed navbar + status bar */
+      body { padding-top: 30px; padding-bottom: 30px; }
+    </style>
+  </head>
+  <body>
+
+    <!-- ══ RETRO BOOT SPLASH ═══════════════════════════════════════ -->
+    <div id="boot-splash" style="
+      position: fixed; inset: 0; z-index: 99999;
+      background: linear-gradient(180deg, #1b0040 0%, #0a0014 45%, #050010 100%);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 20px; font-family: 'VT323', monospace; color: #00ffff;
+      text-shadow: 0 0 10px rgba(0,255,255,.8);
+      animation: boot-fade-out 1.5s ease-out 1s forwards;
+    ">
+      <div style="
+        font-family: 'Press Start 2P', monospace; font-size: 1.2rem;
+        background: linear-gradient(90deg, #ff66cc, #ffcc00, #00ffff, #ccff00, #ff66cc);
+        background-size: 200% auto;
+        -webkit-background-clip: text; background-clip: text;
+        color: transparent;
+        animation: rainbow-shift 3s linear infinite;
+        letter-spacing: .1em;
+      ">PIXEL_VAULT.exe</div>
+      <div style="font-size: 1.1rem; animation: boot-blink 1s step-end infinite;">
+        &#9632; LOADING RETRO VIBES...
+      </div>
+      <div style="width: 200px; height: 3px; background: #000; border: 2px inset #808080; overflow: hidden;">
+        <div style="height: 100%; background: #00ffff; animation: boot-progress 1s ease-out forwards;"></div>
+      </div>
+    </div>
+    <style>
+      @keyframes boot-fade-out {
+        0% { opacity: 1; pointer-events: auto; }
+        99% { opacity: 0; pointer-events: auto; }
+        100% { opacity: 0; pointer-events: none; display: none; }
+      }
+      @keyframes boot-blink {
+        50% { opacity: 0; }
+      }
+      @keyframes boot-progress {
+        from { width: 0%; }
+        to { width: 100%; }
+      }
+    </style>
+
+    <!-- ══ FIXED TITLE BAR (navbar) ══════════════════════════════════ -->
+    <nav id="navbar" class="navbar">
+      <div class="nav-inner">
+        <a href="/" class="nav-logo" data-route="/" onclick="if(typeof clearGalleryFilters==='function')clearGalleryFilters()">
+          <span class="logo-text">PIXEL_<span>VAULT</span>.exe</span>
+        </a>
+
+        <div class="nav-search-wrap">
+          <input id="nav-search-input" class="nav-search-input" type="text"
+                 placeholder="Search photos..." autocomplete="off" />
+          <button class="nav-search-btn" id="nav-search-btn" aria-label="Search">&#128269;</button>
+          <div id="search-dropdown" class="search-dropdown hidden"></div>
+        </div>
+
+        <div class="nav-actions">
+          <div id="guest-actions" class="nav-auth-actions">
+            <button class="btn btn-sm" data-open-auth>Sign In</button>
+            <button class="btn btn-sm btn-primary" data-open-auth>Get Access</button>
+          </div>
+          <div id="user-menu" class="user-menu hidden">
+            <button class="user-avatar-btn" id="user-menu-btn">
+              <img id="user-avatar" src="" alt="" class="avatar avatar-sm" style="display:none" />
+              <div class="avatar-placeholder avatar-sm" style="width:16px;height:16px;font-size:9px">?</div>
+              <span class="user-name-nav" id="user-name"></span>
+            </button>
+            <div id="user-dropdown" class="dropdown-menu hidden">
+              <a href="/profile"     class="dropdown-item" data-route="/profile">My Profile</a>
+              <a href="/uploads"     class="dropdown-item" data-route="/uploads">My Uploads</a>
+              <a href="/bookmarks"   class="dropdown-item" data-route="/bookmarks">Bookmarks</a>
+              <a href="/collections" class="dropdown-item" data-route="/collections">Collections</a>
+              <div class="dropdown-divider"></div>
+              <a href="/admin" id="admin-menu-item" class="dropdown-item admin-item hidden" data-route="/admin">Admin Panel</a>
+              <div class="dropdown-divider hidden" id="admin-divider"></div>
+              <button id="logout-btn" class="dropdown-item danger">Sign Out</button>
+            </div>
+          </div>
+          <button id="upload-btn" class="btn btn-sm hidden">+ Upload</button>
+          <a href="/admin" id="admin-link" class="btn btn-sm btn-ghost hidden" data-route="/admin">Admin</a>
+        </div>
+      </div>
+    </nav>
+
+    <!-- ══ APP SHELL ═════════════════════════════════════════════════ -->
+    <div class="app-shell">
+
+      <!-- ── SITE HEADER (grey Win95 window with hero) ── -->
+      <div class="site-header">
+        <div class="title-bar">
+          <span>PIXEL_VAULT.exe</span>
+          <div class="title-bar-buttons"><span></span><span></span><span></span></div>
+        </div>
+        <div class="hero-bar">
+          <div class="hero-copy">
+            <p class="eyebrow">&#8592;&#8901; WELCOME TO MY HOMEPAGE &#8901;&#8594;</p>
+            <h1>TELEGRAM PHOTO ROLL</h1>
+            <p class="hero-text">
+              Save public channels like old-school photo albums.
+              Click a pic to <strong>flip it</strong> &#x1F500;. Double-click for <strong>fullscreen</strong> &#x1F5BC;.
+              Links go straight to the original Telegram post. <em>*dial-up noises*</em> &#x1F4DE;
+            </p>
+          </div>
+          <div class="hero-actions">
+            <button class="win-button" id="manage-albums-btn" onclick="if(typeof Auth!=='undefined'&&Auth.isAdmin()){if(typeof AdminState!=='undefined')AdminState.tab='channels';if(typeof navigate==='function')navigate('/admin');}else{if(typeof openAuthModal==='function')openAuthModal();if(typeof showToast==='function')showToast('Sign in with your admin access code to add channels & sort categories.','info');}">&#128193; Manage Albums</button>
+            <button class="win-button" id="sync-btn" onclick="window.location.reload()">&#128259; Sync Folder</button>
+          </div>
+        </div>
+        <div class="marquee-wrap">
+          <div class="marquee-track">&#9733; PIXEL_VAULT.EXE &bull; streaming live from Telegram &bull; click = flip &#x1F500; &middot; dblclick = fullscreen &#x1F5BC; &bull; links open original post &#x1F517; &bull; best viewed at any resolution &#128250; &bull; visitor since 1997 (not really) &#128187; &bull; now with 100% more retro vibes &#127925; &#9733;</div>
+        </div>
+      </div>
+
+      <!-- ── CONTENT LAYOUT (sidebar + gallery) ── -->
+      <div class="content-layout">
+
+        <!-- LEFT SIDEBAR — channel shelves -->
+        <aside class="sidebar" id="sidebar">
+          <div class="win-panel">
+            <div class="win-panel-head">MY ALBUMS</div>
+            <div class="panel-body">
+              <div class="panel-heading">
+                <div>
+                  <p class="section-label">CATEGORIES</p>
+                  <h3>Collections</h3>
+                </div>
+                <div class="count-pill" id="sidebar-channel-count">0</div>
+              </div>
+              <div class="channel-list" id="sidebar-categories"></div>
+
+              <div class="panel-heading" style="margin-top:15px">
+                <div>
+                  <p class="section-label">CHANNELS</p>
+                  <h3>Sources</h3>
+                </div>
+              </div>
+              <!-- Channel list rendered by channels.js -->
+              <div class="channel-list" id="sidebar-channels"></div>
+
+              <!-- Nav links -->
+              <nav class="sidebar-nav" style="margin-top:10px">
+                <a href="/" class="sidebar-link active" data-route="/" onclick="if(typeof clearGalleryFilters==='function')clearGalleryFilters()">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>
+                  </svg>
+                  All Photos
+                </a>
+                <a href="/trending" class="sidebar-link" data-route="/trending">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+                  </svg>
+                  Trending
+                </a>
+                <a href="/popular" class="sidebar-link" data-route="/popular">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+                  </svg>
+                  Popular
+                </a>
+              </nav>
+            </div>
+          </div>
+        </aside>
+
+        <!-- RIGHT — GALLERY PANEL -->
+        <div class="win-panel">
+          <div class="win-panel-head">PHOTO WALL</div>
+          <div class="panel-body" style="padding:0">
+
+            <!-- Channel filter chips -->
+            <div id="channel-filter-bar" class="channel-filter-bar"></div>
+
+            <!-- Feed header tabs + gallery grid injected here by JS -->
+            <div id="app-view"></div>
+
+          </div>
+        </div>
+
+      </div><!-- /.content-layout -->
+
+      <!-- ── SITE FOOTER ── -->
+      <div class="site-footer">
+        <strong>PIXEL VAULT</strong> &#x1F47E; &bull; public Telegram scraper &bull; best viewed at any resolution &bull; visitor since 1997 (not really) &bull; <em>*retro vibes intensify*</em> &#x1F4BF; &bull; made with &#x1F499; and nostalgia
+      </div>
+
+    </div><!-- /.app-shell -->
+
+    <!-- ══ BOTTOM STATUS BAR ════════════════════════════════════════ -->
+    <div id="status-bar">
+      <span class="status-count" id="status-count">0 items</span>
+      <a id="status-tg-link" href="#" target="_blank" rel="noopener" style="display:none">Open Telegram message &#8599;</a>
+    </div>
+
+    <!-- ══ FULLSCREEN LIGHTBOX ══════════════════════════════════════ -->
+    <div id="fullscreen-overlay">
+      <button id="fullscreen-close" onclick="closeFullscreen()">[ X ] Close</button>
+      <img id="fullscreen-img" src="" alt="" />
+      <div id="fullscreen-bar">
+        <span id="fullscreen-title"></span>
+        <a id="fullscreen-tg-link" href="#" target="_blank" rel="noopener" class="win-button" style="min-height:28px;padding:2px 10px;font-size:1rem">&#9993; Open Telegram msg</a>
+      </div>
+    </div>
+
+    <!-- ══ TOAST ════════════════════════════════════════════════════ -->
+    <div id="toast-container" aria-live="polite"></div>
+
+    <!-- ══ UPLOAD MODAL ════════════════════════════════════════════ -->
+    <div id="upload-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal" style="width:440px">
+        <div class="modal-header">
+          <span class="modal-title">Upload Media</span>
+          <button class="modal-close" id="upload-modal-close">&#10005;</button>
+        </div>
+        <div class="modal-body">
+          <div id="drop-zone" class="drop-zone" tabindex="0" role="button">
+            <div class="drop-zone-icon">
+              <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <p class="drop-zone-title">Drop files here or click to select</p>
+            <p style="font-size:.9rem;color:#555">Images, Videos, PDFs, ZIPs — max 50MB</p>
+          </div>
+          <input type="file" id="file-input" multiple style="display:none" />
+          <div id="upload-form" class="hidden" style="margin-top:10px">
+            <div class="form-group">
+              <label class="form-label" for="upload-title">Title</label>
+              <input type="text" id="upload-title" class="form-control" placeholder="Enter a title..." />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="upload-description">Description</label>
+              <textarea id="upload-description" class="form-control" rows="2" placeholder="Optional description..."></textarea>
+            </div>
+            <div id="upload-progress" class="upload-progress hidden">
+              <div class="progress-bar-wrap"><div id="upload-progress-bar" class="progress-bar"></div></div>
+              <div id="upload-status" style="font-size:.9rem;margin-top:2px;color:#555"></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="win-button" id="upload-cancel-btn">Cancel</button>
+          <button class="win-button" id="upload-submit-btn" disabled style="background:var(--navy);color:#fff">Upload</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ══ AUTH MODAL ══════════════════════════════════════════════ -->
+    <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal" style="width:320px">
+        <div class="modal-header">
+          <span class="modal-title">PIXEL_VAULT.exe — Access Required</span>
+          <button class="modal-close" id="auth-modal-close">&#10005;</button>
+        </div>
+        <div class="modal-body">
+          <p class="auth-description">Enter your access code to unlock the vault.</p>
+          <div class="form-group">
+            <label class="form-label" for="access-code-input">Access Code</label>
+            <input type="text" id="access-code-input" class="form-control"
+                   placeholder="XXXX-XXXX-XXXX" autocomplete="off" />
+          </div>
+          <div id="auth-error" class="auth-error hidden"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="win-button" onclick="closeAuthModal()">Cancel</button>
+          <button class="win-button" id="redeem-submit" style="background:var(--navy);color:#fff">Enter Vault</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ══ SCRIPTS ══════════════════════════════════════════════════ -->
+    <script src="/static/js/api.js?v=20261205f"></script>
+    <script src="/static/js/channels.js?v=20261205f"></script>
+    <script src="/static/js/app.js?v=20261205f"></script>
+    <script src="/static/js/feed.js?v=20261205f"></script>
+    <script src="/static/js/upload.js?v=20261205f"></script>
+    <script src="/static/js/search.js?v=20261205f"></script>
+    <script src="/static/js/media.js?v=20261205f"></script>
+    <script src="/static/js/profile.js?v=20261205f"></script>
+    <script src="/static/js/collections.js?v=20261205f"></script>
+    <script src="/static/js/admin.js?v=20261205f"></script>
+    <script src="/static/js/retro-cards.js?v=20261205f"></script>
+    <script src="/static/js/retro-effects.js?v=20261205f"></script>
+
+    <!-- Inline auth handler -->
+    <script>
+      (function() {
+        var btn = document.getElementById('redeem-submit');
+        if (!btn) return;
+        btn.addEventListener('click', async function() {
+          var code  = (document.getElementById('access-code-input') || {}).value || '';
+          var errEl = document.getElementById('auth-error');
+          if (!code.trim()) { if(errEl){errEl.textContent='Please enter your access code.';errEl.classList.remove('hidden');} return; }
+          btn.disabled = true; btn.textContent = 'Connecting...';
+          try {
+            var data = await apiFetch('/auth/redeem', { method:'POST', body: JSON.stringify({ code: code.trim() }) });
+            Auth.setToken(data.access_token);
+            Auth.setUser(data.user);
+            closeAuthModal();
+            if (typeof updateNavAuth  === 'function') updateNavAuth();
+            if (typeof loadSidebar   === 'function') loadSidebar();
+            if (typeof showToast     === 'function') showToast('\u2714 Welcome, ' + data.user.username + '!', 'success');
+            if (typeof renderFeedView=== 'function') renderFeedView('latest');
+          } catch(e) {
+            if (errEl) { errEl.textContent = e.message || 'Invalid code.'; errEl.classList.remove('hidden'); }
+          } finally { btn.disabled = false; btn.textContent = 'Enter Vault'; }
+        });
+      })();
+
+      // ═══ PLAYFUL EASTER EGGS ═══════════════════════════════════
+      
+      // Secret Konami code Easter egg
+      (function() {
+        var konamiCode = ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ArrowLeft', 'ArrowRight', 'b', 'a'];
+        var konamiIndex = 0;
+        
+        document.addEventListener('keydown', function(e) {
+          if (e.key === konamiCode[konamiIndex]) {
+            konamiIndex++;
+            if (konamiIndex === konamiCode.length) {
+              document.body.style.animation = 'rainbow-bg 2s ease infinite';
+              if (typeof showToast === 'function') {
+                showToast('🎮 RETRO MODE ACTIVATED! You found the secret!', 'success');
+              }
+              setTimeout(function() {
+                document.body.style.animation = '';
+              }, 5000);
+              konamiIndex = 0;
+            }
+          } else {
+            konamiIndex = 0;
+          }
+        });
+      })();
+
+      // Triple-click title for fun effect
+      (function() {
+        var titleEl = document.querySelector('.hero-copy h1');
+        if (!titleEl) return;
+        var clickCount = 0;
+        var clickTimer = null;
+        
+        titleEl.addEventListener('click', function() {
+          clickCount++;
+          clearTimeout(clickTimer);
+          
+          if (clickCount === 3) {
+            this.style.animation = 'none';
+            setTimeout(() => {
+              this.style.animation = 'rainbow-shift 8s linear infinite, glitch .3s ease 3';
+            }, 10);
+            if (typeof showToast === 'function') {
+              showToast('✨ Extra retro! *dial-up noises*', 'info');
+            }
+            clickCount = 0;
+          } else {
+            clickTimer = setTimeout(() => { clickCount = 0; }, 500);
+          }
+        });
+      })();
+
+      // Add rainbow background animation for easter egg
+      var style = document.createElement('style');
+      style.textContent = `
+        @keyframes rainbow-bg {
+          0% { filter: hue-rotate(0deg); }
+          100% { filter: hue-rotate(360deg); }
+        }
+      `;
+      document.head.appendChild(style);
+
+      // Fun loading messages on sync
+      (function() {
+        var syncBtn = document.getElementById('sync-btn');
+        if (!syncBtn) return;
+        var messages = [
+          'Rewinding VHS...',
+          'Dialing up Telegram...',
+          'Blowing on cartridge...',
+          'Adjusting rabbit ears...',
+          'Defragging memories...',
+          'Loading pixel dust...'
+        ];
+        syncBtn.addEventListener('click', function(e) {
+          e.preventDefault();
+          var msg = messages[Math.floor(Math.random() * messages.length)];
+          this.textContent = '⏳ ' + msg;
+          setTimeout(() => window.location.reload(), 800);
+        });
+      })();
+    </script>
+  </body>
+</html>
