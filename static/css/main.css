@@ -577,6 +577,18 @@ button, a, .btn, .win-button, .feed-card, .channel-card {
   padding: 4px 8px; display: flex; align-items: center; gap: 6px;
   flex-wrap: wrap; min-height: 28px;
 }
+#channel-filter-bar { flex-wrap: nowrap; }
+#channel-picker {
+  width: 17rem;
+  min-width: 0;
+  height: 26px;
+  padding-inline: 4px;
+  border: 2px inset var(--panel);
+  border-radius: 0;
+  background-color: #fff;
+  color: var(--text);
+  font: inherit;
+}
 .channel-chip {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 2px 10px; min-height: 24px;
@@ -1778,6 +1790,17 @@ textarea.form-control { height: auto; padding: 6px 8px; resize: vertical; }
 @media (max-width: 640px) {
   .app-shell { width: calc(100% - 12px); }
   #feed-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+}
+
+@media (max-width: 640px) and (max-height: 700px) {
+  .app-shell:has(#channel-filter-bar:not(.hidden)):has(.feed-header) .hero-bar {
+    padding: 8px;
+    gap: 8px;
+  }
+  .app-shell:has(#channel-filter-bar:not(.hidden)):has(.feed-header) .hero-text {
+    font-size: 1rem;
+    margin-top: 4px;
+  }
 }
 
 /* =====================================================================

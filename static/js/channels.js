@@ -88,6 +88,25 @@ function renderChannelBar() {
     return true;
   });
 
+  var categoryBar = document.getElementById('category-channel-bar');
+  bar.classList.toggle('hidden', !!_activeCategory);
+  categoryBar.classList.toggle('hidden', !_activeCategory);
+  if (_activeCategory) {
+    renderCategoryChannelChips(categoryBar, visibleChannels);
+  } else {
+    var picker = document.getElementById('channel-picker');
+    var options = visibleChannels.map(function(ch) {
+      return new Option('@' + ch.username + ' (' + ch.image_count + ')', ch.id);
+    });
+    options.unshift(new Option(options.length ? 'All Channels' : 'No synced channels', ''));
+    picker.replaceChildren(...options);
+    picker.value = _activeChannel || '';
+    picker.disabled = visibleChannels.length === 0;
+  }
+  renderSidebarChannels();
+}
+
+function renderCategoryChannelChips(bar, visibleChannels) {
   var allBtn = '<button class="channel-chip' + (!_activeChannel ? ' active' : '') + '" onclick="filterByChannel(null)">All Channels</button>';
 
   var chips = visibleChannels.map(function(ch) {
@@ -100,8 +119,6 @@ function renderChannelBar() {
   bar.innerHTML = allBtn + chips +
     (visibleChannels.length === 0 ? '<span style="font-size:10px;color:#808080">No synced channels in this view</span>' : '');
 
-  /* Also populate sidebar channel list */
-  renderSidebarChannels();
 }
 
 function renderSidebarChannels() {
