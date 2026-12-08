@@ -331,6 +331,10 @@ def classify_media(
     - For dedicated single-topic channels (e.g. @jdm_wallpaper, @cute_cats),
       preserve `channel_category_id` unless overridden by overwhelming caption signal.
     """
+    categories = list(categories)
+    if any(cat[0] == channel_category_id and cat[2] == "adult" for cat in categories):
+        return channel_category_id
+
     clean_title = (title or "").strip()
     if clean_title.lower().startswith("from @"):
         clean_title = ""

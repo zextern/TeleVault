@@ -66,7 +66,9 @@ async function renderFeedView(type) {
       '<p style="font-size:10px;color:#555">Add a Telegram channel in Admin and sync.</p>' +
     '</div>';
 
+  var grid = document.getElementById('feed-grid');
   await _loadMore();
+  if (!grid.isConnected) return;
   _setupInfiniteScroll();
 
   /* Start SSE watcher for real-time updates */
@@ -91,7 +93,8 @@ function _feedTabsHtml(active) {
    Load + append cards
    ══════════════════════════════════════════════════════════════════════ */
 async function _loadMore() {
-  if (FeedState.loading || FeedState.exhausted) return;
+  var grid = document.getElementById('feed-grid');
+  if (!grid || FeedState.loading || FeedState.exhausted) return;
   FeedState.loading = true;
 
   var loader = document.getElementById('feed-loader');
@@ -99,6 +102,7 @@ async function _loadMore() {
 
   try {
     var res   = await apiFetch(feedApiUrl(FeedState.type, FeedState.page));
+    if (!grid.isConnected) return;
     var items = (res && res.items) ? res.items : [];
 
     if (!items.length && FeedState.page === 1) {
@@ -116,9 +120,9 @@ async function _loadMore() {
 
   } catch (err) {
     console.error('[feed] load error:', err);
-    if (typeof showToast === 'function') showToast('Load failed: ' + err.message, 'error');
+    if (grid.isConnected && typeof showToast === 'function') showToast('Load failed: ' + err.message, 'error');
   } finally {
-    FeedState.loading = false;
+    if (grid.isConnected) FeedState.loading = false;
     if (loader) loader.classList.add('hidden');
   }
 }
@@ -189,7 +193,7 @@ function _handleImgError(img, mediaId) {
   if (!id) return;
   img.dataset.fbTried = '1';
   img.removeAttribute('data-src');
-  img.src = '/api/media/' + id + '/download?fallback=1';
+  img.src = '/api/media/' + id + '/thumb?fallback=1';
 }
 window._handleImgError = _handleImgError;
 
@@ -210,7 +214,7 @@ function _swapSrc(img) {
     var id = img.dataset.mediaId;
     if (id && !img.dataset.fbTried && src.indexOf('http') === 0) {
       img.dataset.fbTried = '1';
-      var fbSrc = '/api/media/' + id + '/download?fallback=1';
+      var fbSrc = '/api/media/' + id + '/thumb?fallback=1';
       var fbImg = new Image();
       fbImg.onload = function() {
         img.src = fbSrc;
@@ -313,6 +317,7 @@ async function _silentRefresh(newCount) {
               (cat ? ('&category_id=' + cat) : '') +
               '&seed=' + FeedState.seed;
     var res   = await apiFetch(url);
+    if (!grid.isConnected) return;
     var items = (res && res.items) ? res.items : [];
     if (!items.length) return;
 

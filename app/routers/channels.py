@@ -97,24 +97,14 @@ async def bootstrap_public_channels() -> int:
             await db.flush()
             log.info("Seeded %d default categories", len(default_cats))
 
-        # Seed initial channels from channels.json only once when DB has no channels yet,
-        # so channels edited or removed via the web UI stay exactly as configured.
-        ch_count = (await db.execute(select(func.count(TelegramChannel.id)))).scalar() or 0
-        if ch_count > 0:
-            await db.commit()
-            return 0
-
+        # Admin removal deactivates the row. Keep its identity and settings
+        # while picking up newly curated sources on existing installations.
+        registered = {name.casefold() for name in await db.scalars(select(TelegramChannel.username))}
         for item in payload:
             if not isinstance(item, dict):
                 continue
             username = str(item.get("username") or item.get("slug") or "").strip().lstrip("@")
-            if not username:
-                continue
-
-            existing = (
-                await db.execute(select(TelegramChannel).where(TelegramChannel.username == username))
-            ).scalar_one_or_none()
-            if existing:
+            if not username or username.casefold() in registered:
                 continue
 
             title = item.get("displayName") or username
@@ -131,16 +121,10 @@ async def bootstrap_public_channels() -> int:
                 )).scalar_one_or_none()
                 if cat_row:
                     cat_id = cat_row.id
+                else:
+                    continue
 
-            if existing:
-                existing.is_active = True
-                existing.title = existing.title or title
-                existing.description = existing.description or description
-                existing.avatar_url = existing.avatar_url or avatar_url
-                if cat_id and not existing.category_id:
-                    existing.category_id = cat_id
-                continue
-
+            registered.add(username.casefold())
             db.add(
                 TelegramChannel(
                     username=username,
@@ -171,27 +155,36 @@ async def sync_all_active_channels(limit_per_channel: int = 200) -> dict:
             )
         ).scalars().all()
 
-    synced = 0
-    for channel in channels:
-        try:
-            if await _do_sync(channel.id, limit=limit_per_channel):
-                synced += 1
-        except Exception as exc:
-            log.warning("Bulk sync failed for @%s: %s", channel.username, exc)
+    slots = asyncio.Semaphore(3)
 
-    return {"channels": len(channels), "synced": synced}
+    async def sync_one(channel: TelegramChannel) -> bool:
+        async with slots:
+            try:
+                return await _do_sync(channel.id, limit=limit_per_channel)
+            except Exception as exc:
+                log.warning("Bulk sync failed for @%s: %s", channel.username, exc)
+                return False
+
+    results = await asyncio.gather(*(sync_one(channel) for channel in channels))
+    return {"channels": len(channels), "synced": sum(results)}
 
 
 @router.get("")
 async def list_channels(db: AsyncSession = Depends(get_db)):
     count_rows = (
         await db.execute(
-            select(Media.source_channel_id, func.count(Media.id))
-            .where(Media.is_deleted == False, Media.source_channel_id.isnot(None))  # noqa: E712
-            .group_by(Media.source_channel_id)
+            select(Media.source_channel_id, Media.category_id, func.count(Media.id))
+            .where(Media.is_deleted == False, Media.source_channel_id.isnot(None),
+                   Media.channel_type == ChannelType.public, Media.file_type == FileType.image)  # noqa: E712
+            .group_by(Media.source_channel_id, Media.category_id)
         )
     ).all()
-    count_map = {row[0]: row[1] for row in count_rows}
+    totals = {}
+    per_category = {}
+    for channel_id, category_id, count in count_rows:
+        totals[channel_id] = totals.get(channel_id, 0) + count
+        if category_id is not None:
+            per_category.setdefault(channel_id, {})[category_id] = count
 
     result = await db.execute(
         select(TelegramChannel)
@@ -210,7 +203,8 @@ async def list_channels(db: AsyncSession = Depends(get_db)):
             "description": c.description,
             "avatar_url": c.avatar_url,
             "member_count": c.member_count,
-            "image_count": count_map.get(c.id, 0),
+            "image_count": totals.get(c.id, 0),
+            "category_counts": per_category.get(c.id, {}),
             "last_synced_at": c.last_synced_at.isoformat() if c.last_synced_at else None,
         }
         for c in channels
@@ -498,7 +492,6 @@ async def _sync_channel(channel_id: int, limit: int) -> bool:
                 continue
 
             cdn = img.get("cdn_url")          # direct CDN URL (HTML scrape path)
-            thumb = img.get("thumbnail_data_uri")  # tiny base64 (Telethon fallback)
 
             media_cat_id = classify_media(
                 title=title,
@@ -525,7 +518,7 @@ async def _sync_channel(channel_id: int, limit: int) -> bool:
                 file_size=0,
                 width=img["width"],
                 height=img["height"],
-                thumbnail=cdn or thumb,   # CDN URL preferred; base64 as fallback
+                thumbnail=cdn,
                 cdn_url=cdn,              # stored separately for redirect logic
                 owner_id=owner_id,
                 source_channel_id=channel_id,

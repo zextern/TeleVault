@@ -27,6 +27,7 @@ from app.database import get_db
 from app.models.api_key import ApiKey, FileCache, Webhook
 from app.models.media import ChannelType, FileType, Media, MediaTag, Tag
 from app.routers.channels import sync_all_active_channels
+from app.storage.photo_proxy import telegram_photo_response
 from app.storage.factory import get_storage_provider
 
 log = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ def _media_out(m: Media) -> dict:
         "size": m.file_size,
         "url": f"/api/media/{m.id}/stream",
         "download_url": f"/api/media/{m.id}/download",
-        "thumbnail": m.thumbnail,
+        "thumbnail": m.preview_url,
         "width": m.width,
         "height": m.height,
         "duration": m.duration,
@@ -291,7 +292,9 @@ async def v1_get_file(
     if is_private and media.owner_id != api_key.user_id:
         raise HTTPException(status_code=404, detail="File not found.")
 
-    cdn_url = await _get_or_build_cdn_url(media, db)
+    if not is_private and media.cdn_url and media.file_type in _IMAGE_TYPES:
+        return await telegram_photo_response(media.cdn_url)
+    cdn_url = None if media.file_type in _IMAGE_TYPES else await _get_or_build_cdn_url(media, db)
     if cdn_url:
         return RedirectResponse(url=cdn_url, status_code=302)
 
@@ -308,7 +311,7 @@ async def v1_get_file(
     return Response(
         content=file_bytes,
         media_type=media.mime_type or "application/octet-stream",
-        headers={"Cache-Control": "private, no-store" if is_private else "public, max-age=3600"},
+        headers={"Cache-Control": "private, no-store" if is_private or media.file_type in _IMAGE_TYPES else "public, max-age=3600"},
     )
 
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import mimetypes
 import re
-from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -46,6 +45,7 @@ from app.schemas.media import (
     ReportCreate,
 )
 from app.services.media_access import ensure_media_access, get_accessible_media, visible_media
+from app.storage.photo_proxy import telegram_photo_response
 from app.storage.factory import get_storage_provider
 
 log = logging.getLogger(__name__)
@@ -83,8 +83,6 @@ _BLOCKED_UPLOAD_MIMES: frozenset[str] = frozenset({
     "image/svg+xml", "text/html", "application/xhtml+xml",
     "application/javascript", "text/javascript",
 })
-_THUMB_CACHE: OrderedDict[int, tuple[bytes, str]] = OrderedDict()
-_THUMB_CACHE_MAX = 256
 
 
 def _safe_filename(raw: str | None, fallback: str) -> str:
@@ -174,7 +172,7 @@ def _serialize_media(m: Media) -> dict:
         "mime_type": m.mime_type,
         "file_size": m.file_size,
         "original_filename": m.original_filename,
-        "thumbnail": m.thumbnail,
+        "thumbnail": m.preview_url,
         "width": m.width,
         "height": m.height,
         "duration": m.duration,
@@ -361,17 +359,11 @@ async def download_media(
     db: AsyncSession = Depends(get_db),
     current_user: User | None = Depends(get_optional_user),
 ):
-    """Serve image directly from Telegram CDN when available (zero proxy).
-    Falls back to live Telegram stream when fallback=true or no CDN URL.
-    """
+    """Return the image through the gallery with disk caching disabled."""
     media = await get_accessible_media(db, media_id, current_user)
-
-    # Fast path — redirect directly to Telegram CDN unless fallback requested
-    cdn = getattr(media, "cdn_url", None)
-    if cdn and not fallback and media.channel_type != ChannelType.private:
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=cdn, status_code=302,
-                                headers={"Cache-Control": "public, max-age=86400"})
+    cdn = media.cdn_url
+    if cdn and not fallback and media.channel_type == ChannelType.public:
+        return await telegram_photo_response(cdn)
 
     # Slow path — stream via Telethon (uploaded media, Telethon-synced, or expired CDN fallback)
     storage = get_storage_provider()
@@ -388,7 +380,7 @@ async def download_media(
             if media.thumbnail and media.thumbnail.startswith("data:image/") and ";base64," in media.thumbnail:
                 import base64
                 b64 = media.thumbnail.split(";base64,", 1)[1]
-                return Response(content=base64.b64decode(b64), media_type="image/jpeg")
+                return Response(content=base64.b64decode(b64), media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
             raise HTTPException(status_code=404, detail="Media was removed from Telegram.")
         raise HTTPException(status_code=502, detail="Could not fetch file from Telegram.")
 
@@ -400,14 +392,13 @@ async def download_media(
     mime = (media.mime_type or "image/jpeg").lower()
     disp = "inline" if mime in _SAFE_INLINE_MIMES else "attachment"
     fname = _safe_filename(media.original_filename, f"img_{media_id}.jpg")
-    cache_hdr = "private, no-store" if media.channel_type == ChannelType.private else "public, max-age=3600, immutable"
     return Response(
         content=file_bytes,
         media_type=mime,
         headers={
             "Content-Disposition": f'{disp}; filename="{fname}"',
             "Content-Length": str(len(file_bytes)),
-            "Cache-Control": cache_hdr,
+            "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -444,7 +435,7 @@ async def stream_media(
         media_type=mime,
         headers={
             "Content-Disposition": f'{disp}; filename="{fname}"',
-            "Cache-Control": "private, no-store" if media.channel_type == ChannelType.private else "private, max-age=3600",
+            "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -453,13 +444,14 @@ async def stream_media(
 @router.get("/{media_id}/thumb")
 async def thumb_media(
     media_id: int,
+    fallback: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     current_user: User | None = Depends(get_optional_user),
 ):
     """Return a small preview thumbnail for feed cards.
     For images: fetches from Telegram and resizes to 480px wide.
     For other types: returns a tiny placeholder SVG.
-    Responses are cached aggressively by the browser.
+    Preview bytes are kept in memory during the request.
     """
     media = await get_accessible_media(db, media_id, current_user)
     is_private = media.channel_type == ChannelType.private
@@ -478,25 +470,17 @@ async def thumb_media(
         return Response(
             content=svg.encode(),
             media_type="image/svg+xml",
-            headers={"Cache-Control": "private, no-store" if is_private else "public, max-age=86400"},
+            headers={"Cache-Control": "private, no-store"},
         )
 
-    # Image: redirect to CDN if available, otherwise fetch and resize
-    cdn = getattr(media, "cdn_url", None)
-    if cdn and not is_private:
-        from fastapi.responses import RedirectResponse
-        return RedirectResponse(url=cdn, status_code=302,
-                                headers={"Cache-Control": "public, max-age=86400"})
-
-    # In-memory LRU thumb cache for public media (prevents repeated Telethon RPCs)
-    if not is_private and media_id in _THUMB_CACHE:
-        cached_bytes, cached_mime = _THUMB_CACHE[media_id]
-        _THUMB_CACHE.move_to_end(media_id)
-        return Response(
-            content=cached_bytes,
-            media_type=cached_mime,
-            headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"},
-        )
+    adult = bool(media.category_id and await db.scalar(
+        select(Category.id).where(Category.id == media.category_id, Category.slug == "adult")
+    ))
+    if media.cdn_url and not is_private and not fallback:
+        preview = await telegram_photo_response(media.cdn_url)
+        if not adult:
+            return preview
+        return _blurred_preview(preview.body)
 
     # Telethon fallback — fetch medium thumb from Telegram and resize
     storage = get_storage_provider()
@@ -519,6 +503,9 @@ async def thumb_media(
         log.error("Thumb fetch failed for media %d: %s", media_id, exc)
         raise HTTPException(status_code=502, detail="Could not fetch from Telegram.")
 
+    if adult:
+        return _blurred_preview(file_bytes)
+
     # Try to resize with Pillow if available
     try:
         import io
@@ -537,19 +524,32 @@ async def thumb_media(
         out_bytes = file_bytes
         mime = media.mime_type or "image/jpeg"
 
-    if not is_private:
-        _THUMB_CACHE[media_id] = (out_bytes, mime)
-        if len(_THUMB_CACHE) > _THUMB_CACHE_MAX:
-            _THUMB_CACHE.popitem(last=False)
-
     return Response(
         content=out_bytes,
         media_type=mime,
         headers={
-            "Cache-Control": "private, no-store" if is_private else "public, max-age=86400",
+            "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+def _blurred_preview(data: bytes) -> Response:
+    import io
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            size = source.size
+            source.thumbnail((5, 5))
+            blurred = source.convert("RGB").resize(
+                (160, max(1, min(240, round(160 * size[1] / size[0])))), Image.Resampling.BILINEAR
+            )
+            buf = io.BytesIO()
+            blurred.save(buf, "JPEG")
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(502, "Blurred preview unavailable.") from exc
+    return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/{media_id}")

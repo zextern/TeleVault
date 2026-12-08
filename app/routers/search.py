@@ -120,7 +120,7 @@ def _card(m: Media) -> dict:
         "id": m.id,
         "title": m.title,
         "file_type": str(m.file_type),
-        "thumbnail": m.thumbnail,
+        "thumbnail": m.preview_url,
         "width": m.width,
         "height": m.height,
         "like_count": m.like_count,

@@ -73,7 +73,8 @@ function mediaCardHtml(item) {
   var itemJson = JSON.stringify({
     id: item.id, title: item.title,
     stream_url: fullSrc, telegramUrl: tgUrl
-  }).replace(/"/g, '&quot;');
+  });
+  itemJson = escHtml(itemJson);
 
   return '<div class="feed-card" data-media-id="' + item.id +
       '" data-file-type="' + item.file_type + '" data-item="' + itemJson + '">' +
@@ -83,6 +84,8 @@ function mediaCardHtml(item) {
         '<section class="card-face card-front">' +
           '<div class="media-shell">' +
             imgHtml +
+            (item.is_nsfw ? '<span class="nsfw-hint">NSFW · Double-click to view</span>' : '') +
+            (item.source_username ? '<span class="photo-source">@' + escHtml(item.source_username) + '</span>' : '') +
             (isVideo ? '<div class="media-type-badge">&#9654;</div>' : '') +
           '</div>' +
         '</section>' +

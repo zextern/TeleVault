@@ -1,8 +1,11 @@
+import io
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 from httpx import ASGITransport, AsyncClient
+from fastapi.responses import Response
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -10,7 +13,7 @@ from app import database
 from app.jobs import scheduler
 from app.models.api_key import ApiKey
 from app.models.channel import TelegramChannel
-from app.models.media import FileType, Media
+from app.models.media import Category, FileType, Media
 from app.models.user import User, UserRole
 from app.routers import channels
 from main import app
@@ -27,6 +30,41 @@ class BackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions.begin() as db:
             db.add(User(id=1, username="admin", email="admin@example.com",
                         hashed_password="unused", role=UserRole.admin))
+
+    async def test_source_rotation_and_sensitive_previews(self):
+        async with self.sessions.begin() as db:
+            db.add_all([Category(id=1, name="Birds", slug="birds"),
+                        Category(id=2, name="Adult", slug="adult")])
+            for cid in range(1, 5):
+                db.add(TelegramChannel(id=cid, username=f"source{cid}"))
+            for mid, cid in enumerate([1, 1, 1, 1, 2, 3, 4], start=1):
+                db.add(Media(id=mid, owner_id=1, category_id=2 if cid == 4 else 1,
+                             source_channel_id=cid, telegram_message_id=mid,
+                             telegram_channel_id=cid, telegram_file_id=str(mid),
+                             cdn_url="https://cdn4.telesco.pe/test", title="Photo",
+                             file_type=FileType.image))
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            url = "/api/feed/latest?category=birds&seed=123&per_page=3"
+            first = (await client.get(url)).json()["items"]
+            self.assertEqual({m["source_username"] for m in first}, {"source1", "source2", "source3"})
+            second = (await client.get(url + "&page=2")).json()["items"]
+            self.assertEqual(len({m["id"] for m in first + second}), 6)
+            general = (await client.get("/api/feed/latest")).json()["items"]
+            self.assertEqual(len(general), 6)
+            adult = (await client.get("/api/feed/latest?category=adult")).json()["items"]
+            self.assertEqual([m["is_nsfw"] for m in adult], [True])
+            buf = io.BytesIO()
+            Image.new("RGB", (400, 200), "blue").save(buf, "JPEG")
+            synthetic = buf.getvalue()
+            with patch("app.routers.media.telegram_photo_response",
+                       new=AsyncMock(return_value=Response(synthetic, media_type="image/jpeg"))):
+                preview = await client.get(adult[0]["thumbnail"])
+                self.assertEqual(preview.status_code, 200)
+                self.assertEqual(preview.headers["cache-control"], "private, no-store")
+                self.assertEqual(Image.open(io.BytesIO(preview.content)).size, (160, 80))
+                self.assertNotEqual(preview.content, synthetic)
+                full = await client.get(adult[0]["stream_url"])
+                self.assertEqual(full.content, synthetic)
 
     async def test_trending_after_sqlite_timestamp_round_trip(self):
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)

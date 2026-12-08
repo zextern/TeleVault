@@ -81,7 +81,7 @@ async def get_tag(
         "total": total,
         "page": page,
         "per_page": per_page,
-        "items": [{"id": m.id, "title": m.title, "thumbnail": m.thumbnail,
+        "items": [{"id": m.id, "title": m.title, "thumbnail": m.preview_url,
                    "file_type": str(m.file_type)} for m in items],
     }
 
@@ -150,7 +150,7 @@ async def get_category(
         "total": total,
         "page": page,
         "per_page": per_page,
-        "items": [{"id": m.id, "title": m.title, "thumbnail": m.thumbnail,
+        "items": [{"id": m.id, "title": m.title, "thumbnail": m.preview_url,
                    "file_type": str(m.file_type)} for m in items],
     }
 

@@ -578,6 +578,19 @@ button, a, .btn, .win-button, .feed-card, .channel-card {
   flex-wrap: wrap; min-height: 28px;
 }
 #channel-filter-bar { flex-wrap: nowrap; }
+#mobile-category { display: none; }
+@media (max-width: 960px) {
+  .gallery-filters { display: flex; align-items: center; background: var(--panel); }
+  #mobile-category {
+    display: block;
+    margin-left: 6px;
+    max-width: 38%;
+    height: 26px;
+    border: 2px inset var(--panel);
+    font: inherit;
+  }
+  .gallery-filters .channel-filter-bar { min-width: 0; flex: 1; }
+}
 #channel-picker {
   width: 17rem;
   min-width: 0;
@@ -633,6 +646,23 @@ button, a, .btn, .win-button, .feed-card, .channel-card {
   position: relative;
   display: inline-block;
 }
+
+.photo-source, .nsfw-hint {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  max-width: calc(100% - 8px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 4px;
+  background: var(--panel);
+  color: var(--navy);
+  border: 1px outset var(--panel);
+  font: 12px monospace;
+  pointer-events: none;
+}
+.nsfw-hint { bottom: auto; top: 4px; background: var(--navy); color: white; }
 
 .gallery-header h2::after {
   content: "";

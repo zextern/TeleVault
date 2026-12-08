@@ -4,7 +4,7 @@ import hashlib
 import time
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select, text
+from sqlalchemy import BigInteger, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -33,26 +33,14 @@ def _card(m: Media, ch_username: str | None = None) -> dict:
     if ch_username and m.telegram_message_id:
         tg_url = f"https://t.me/{ch_username}/{m.telegram_message_id}"
 
-    # CDN URL — direct from Telegram's CDN, zero server proxy.
-    # Prefer cdn_url; fall back to thumbnail (may also be a CDN URL for
-    # recently-synced records, or a base64 data URI for older ones).
-    cdn = getattr(m, "cdn_url", None)
-    thumb = cdn or (m.thumbnail if m.thumbnail else None)
-
-    # stream_url: if we have a CDN URL, point straight to it so the browser
-    # fetches the image from Telegram's CDN with no round-trip through our server.
-    # Fall back to the proxy endpoint only for older records without a CDN URL
-    # (e.g. manually uploaded media or Telethon-fallback synced records).
-    stream_url = cdn or f"/api/media/{m.id}/download"
-
-    # Fast crisp grid card URL: CDN if available, else medium Telethon thumb
-    card_url = cdn or (f"/api/media/{m.id}/thumb" if ft in ("image", "gif") else stream_url)
+    stream_url = f"/api/media/{m.id}/download"
+    card_url = m.preview_url or stream_url
 
     return {
         "id": m.id,
         "title": m.title,
         "file_type": ft,
-        "thumbnail": thumb,
+        "thumbnail": m.preview_url,
         "card_url": card_url,
         "stream_url": stream_url,
         "telegram_url": tg_url,
@@ -62,6 +50,8 @@ def _card(m: Media, ch_username: str | None = None) -> dict:
         "view_count": m.view_count or 0,
         "channel_type": _ft(m.channel_type),
         "source_channel_id": m.source_channel_id,
+        "source_username": ch_username,
+        "is_nsfw": bool(m.category and m.category.slug == "adult"),
         "created_at": m.created_at.isoformat() if m.created_at else None,
         "owner": {
             "id": owner.id,
@@ -84,6 +74,9 @@ def _base_q(channel_id: int | None = None, category_id: int | None = None, categ
         q = q.where(Media.category_id == category_id)
     elif category_slug:
         q = q.join(Category, Media.category_id == Category.id).where(Category.slug == category_slug)
+    else:
+        adult = select(Category.id).where(Category.slug == "adult")
+        q = q.where(or_(Media.category_id.is_(None), Media.category_id.not_in(adult)))
     return q
 
 
@@ -97,12 +90,16 @@ async def _fast_paginate(q, page: int, per_page: int, db: AsyncSession, shuffle_
     Fast paginate — avoids expensive COUNT(*) by fetching per_page+1 items.
     Also loads channel usernames in one extra query for Telegram link generation.
     """
-    q_with_owner = q.options(selectinload(Media.owner))
+    q_with_owner = q.options(selectinload(Media.owner), selectinload(Media.category))
 
     if shuffle_seed is not None:
-        q_with_owner = q_with_owner.order_by(
-            text(f"(media.id * {shuffle_seed}) % 999983")
+        multiplier = shuffle_seed % 999982 + 1
+        shuffle_key = (cast(Media.id, BigInteger) * multiplier) % 999983
+        # Take one photo from each source before taking its second photo.
+        source_rank = func.row_number().over(
+            partition_by=Media.source_channel_id, order_by=(shuffle_key, Media.id)
         )
+        q_with_owner = q_with_owner.order_by(source_rank, shuffle_key, Media.id)
 
     rows = (
         await db.execute(

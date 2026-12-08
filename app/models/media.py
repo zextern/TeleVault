@@ -125,6 +125,12 @@ class Media(Base):
         Integer, nullable=True, index=True  # FK to telegram_channels.id
     )
 
+    @property
+    def preview_url(self) -> str | None:
+        if self.file_type in (FileType.image, FileType.gif) or self.thumbnail:
+            return f"/api/media/{self.id}/thumb"
+        return None
+
     # Engagement counters (denormalized for performance)
     view_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     like_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

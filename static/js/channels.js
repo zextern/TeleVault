@@ -39,6 +39,11 @@ async function loadCategories() {
 function renderSidebarCategories() {
   var el = document.getElementById('sidebar-categories');
   if (!el) return;
+  var mobilePicker = document.getElementById('mobile-category');
+  mobilePicker.replaceChildren(new Option('All Photos', ''), ..._categories.map(function(cat) {
+    return new Option(cat.slug === 'adult' ? 'Adult (NSFW)' : cat.name, cat.id);
+  }));
+  mobilePicker.value = _activeCategory || '';
   if (!_categories.length) {
     el.innerHTML = '<div style="padding:2px 8px;font-size:9px;color:#808080">No categories yet</div>';
     /* Zero out the pill */
@@ -58,7 +63,7 @@ function renderSidebarCategories() {
     return '<button class="sidebar-link' + (_activeCategory === cat.id ? ' active' : '') + '"' +
       ' onclick="filterByCategory(' + cat.id + ')">' +
         '<span class="cat-icon">' + (cat.icon || '📁') + '</span> ' +
-        '<span>' + escHtml(cat.name) + '</span>' +
+        '<span>' + (cat.slug === 'adult' ? 'Adult (NSFW)' : escHtml(cat.name)) + '</span>' +
         (count > 0
           ? '<span class="cat-count">' + count + '</span>'
           : '') +
@@ -84,7 +89,8 @@ function renderChannelBar() {
 
   var visibleChannels = _channels.filter(function(ch) {
     if ((ch.image_count || 0) <= 0) return false;
-    if (_activeCategory && ch.category_id !== _activeCategory) return false;
+    if (_activeCategory && !(ch.category_counts || {})[_activeCategory]) return false;
+    if (!_activeCategory && ch.category_name === 'Adult') return false;
     return true;
   });
 
@@ -103,7 +109,7 @@ function renderChannelBar() {
     picker.value = _activeChannel || '';
     picker.disabled = visibleChannels.length === 0;
   }
-  renderSidebarChannels();
+  renderSidebarChannels(visibleChannels);
 }
 
 function renderCategoryChannelChips(bar, visibleChannels) {
@@ -112,7 +118,7 @@ function renderCategoryChannelChips(bar, visibleChannels) {
   var chips = visibleChannels.map(function(ch) {
     return '<button class="channel-chip' + (_activeChannel === ch.id ? ' active' : '') + '" onclick="filterByChannel(' + ch.id + ')">' +
       '@' + escHtml(ch.username) +
-      (ch.image_count ? ' (' + ch.image_count + ')' : '') +
+      ' (' + ch.category_counts[_activeCategory] + ')' +
     '</button>';
   }).join('');
 
@@ -121,10 +127,9 @@ function renderCategoryChannelChips(bar, visibleChannels) {
 
 }
 
-function renderSidebarChannels() {
+function renderSidebarChannels(activeChannels) {
   var el = document.getElementById('sidebar-channels');
   if (!el) return;
-  var activeChannels = _channels.filter(function(ch) { return (ch.image_count || 0) > 0; });
   if (!activeChannels.length) {
     el.innerHTML = '<div style="padding:2px 8px;font-size:9px;color:#808080">No synced channels yet</div>';
     return;

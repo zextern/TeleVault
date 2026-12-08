@@ -82,11 +82,6 @@ async function renderLightboxContent(media) {
         <svg width="16" height="16" viewBox="0 0 24 24" fill="${bookmarked ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2"><path d="m19 21-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
         Bookmark
       </button>
-      <a href="${media.telegram_file_id ? `/api/media/${media.id}/download` : '#'}"
-         class="action-btn" target="_blank" rel="noopener" title="Download">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15" transform="rotate(180 12 9)"/></svg>
-        Download
-      </a>
     </div>
 
     <div class="lightbox-panel-meta">

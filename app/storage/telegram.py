@@ -92,8 +92,7 @@ class TelegramStorageProvider(StorageProvider):
 
         Uses the public Telegram web preview — no MTProto download, no bytes
         stored locally. Each result contains a `cdn_url` (full-size CDN image
-        URL served directly to the browser) and a `thumbnail_data_uri` (None —
-        the CDN URL is used for both thumbnail and full-size display).
+        URL used by the gallery to serve the image on demand).
 
         Falls back to Telethon metadata-only if the channel has no web preview.
         """
@@ -173,7 +172,6 @@ class TelegramStorageProvider(StorageProvider):
                     "height":             None,
                     "caption":            caption,
                     "cdn_url":            cdn_url,
-                    "thumbnail_data_uri": None,   # CDN URL used directly
                 })
 
             # Next-page link (points to older messages: ?before=<id>)
@@ -249,16 +247,7 @@ class TelegramStorageProvider(StorageProvider):
             )
 
         # ── Telethon fallback (metadata-only, no CDN URL) ─────────────────
-        import base64
-        from telethon.tl.types import InputMessagesFilterPhotos, PhotoSize
-
-        try:
-            from telethon.tl.types import PhotoStripped
-        except ImportError:
-            try:
-                from telethon.tl.types import PhotoStrippedSize as PhotoStripped
-            except ImportError:
-                PhotoStripped = None
+        from telethon.tl.types import InputMessagesFilterPhotos
 
         client = await self._get_client()
         entity = await client.get_entity(channel_username)
@@ -284,28 +273,6 @@ class TelegramStorageProvider(StorageProvider):
                 else:
                     width = height = None
 
-                thumb_uri = None
-                for s in sizes:
-                    if PhotoStripped is not None and isinstance(s, PhotoStripped):
-                        raw = s.bytes
-                        if len(raw) >= 3:
-                            full = (
-                                b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01"
-                                b"\x00\x00\x01\x00\x01\x00\x00" + raw[3:]
-                            )
-                            thumb_uri = (
-                                "data:image/jpeg;base64,"
-                                + base64.b64encode(full).decode()
-                            )
-                        break
-                    elif isinstance(s, PhotoSize) and getattr(s, "type", "") == "s":
-                        if hasattr(s, "bytes") and s.bytes:
-                            thumb_uri = (
-                                "data:image/jpeg;base64,"
-                                + base64.b64encode(s.bytes).decode()
-                            )
-                        break
-
                 results.append({
                     "message_id":         message.id,
                     "channel_id":         channel_id,
@@ -314,7 +281,6 @@ class TelegramStorageProvider(StorageProvider):
                     "height":             height,
                     "caption":            message.text or "",
                     "cdn_url":            None,   # not available via Telethon
-                    "thumbnail_data_uri": thumb_uri,
                 })
             except Exception:
                 continue

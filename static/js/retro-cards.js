@@ -10,7 +10,7 @@
 
   /* ── Parse item data from .feed-card wrapper ── */
   function _item(feedCard) {
-    try { return JSON.parse((feedCard.dataset.item || '{}').replace(/&quot;/g, '"')); }
+    try { return JSON.parse(feedCard.dataset.item || '{}'); }
     catch (_) { return {}; }
   }
 
@@ -95,21 +95,31 @@
 
     var _clickTimer = null;
 
+    function reveal() {
+      clearTimeout(_clickTimer);
+      _clickTimer = null;
+      var gc = feedCard.querySelector('.gallery-card');
+      if (gc && gc.classList.contains('is-flipped')) {
+        gc.classList.remove('is-flipped');
+        _flipped = null;
+        _hideStatusLink();
+      }
+      openFullscreen(_item(feedCard));
+    }
+
+    feedCard.addEventListener('dblclick', function (e) {
+      if (e.target.closest('a')) return;
+      var overlay = document.getElementById('fullscreen-overlay');
+      if (overlay && !overlay.classList.contains('active')) reveal();
+    });
+
     feedCard.addEventListener('click', function (e) {
       /* Don't intercept clicks on links (back-side "Open message" link) */
       if (e.target.closest('a')) return;
 
       if (_clickTimer) {
         /* Second click within 280ms → double-click → fullscreen */
-        clearTimeout(_clickTimer);
-        _clickTimer = null;
-        var gc = feedCard.querySelector('.gallery-card');
-        if (gc && gc.classList.contains('is-flipped')) {
-          gc.classList.remove('is-flipped');
-          _flipped = null;
-          _hideStatusLink();
-        }
-        openFullscreen(_item(feedCard));
+        reveal();
       } else {
         _clickTimer = setTimeout(function () {
           _clickTimer = null;

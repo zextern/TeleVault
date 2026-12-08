@@ -1,10 +1,10 @@
 # PIXEL_VAULT.exe (TeleVault)
 
-Retro Win95-inspired gallery that streams public Telegram channel images directly from Telegram (via `t.me/s/` direct CDN URLs or RAM-only Telethon thumbnail/media streaming) and automatically classifies them into customizable categories.
+Retro Win95-inspired gallery that displays public Telegram channel photos on demand and automatically classifies them into customizable categories.
 
 ## Features
 
-- **Zero Local Media Downloads:** Displays photos directly from Telegram CDN URLs or streams resized `480px` thumbnails via Telethon in RAM.
+- **Photo storage.** The gallery indexes Telegram references and metadata. It fetches photo bytes into memory when viewed and sends `Cache-Control: private, no-store` to browsers. Viewers can still capture or manually save what they see.
 - **Dynamic Categories & Auto-Sorting:** Categorizes posts by `#hashtags`, captions, channel metadata, and admin-editable category keywords (`Admin -> Categories`), with built-in promo/ad filtering (`is_spam_or_ad`).
 - **Channel Management:** Add public `@channel` usernames or `t.me/` links, assign categories or leave on **Auto-Sort by Content**, and remove or purge channels from **Manage Albums**.
 - **Infinite Scroll & Retro UI:** Polaroid flip cards, double-click fullscreen preview, live search, collections/bookmarks, and SSE sync updates.
