@@ -8,8 +8,9 @@ from app.auth import get_current_user
 from app.database import get_db
 from app.models.collection import Folder, FolderItem
 from app.models.media import Media
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.collection import FolderCreate, FolderOut
+from app.services.media_access import get_accessible_media, visible_media
 
 router = APIRouter(prefix="/folders", tags=["folders"])
 
@@ -76,7 +77,8 @@ async def add_to_folder(
     if folder.owner_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not your folder.")
     added = 0
-    for mid in media_ids:
+    for mid in dict.fromkeys(media_ids):
+        await get_accessible_media(db, mid, current_user)
         existing = (
             await db.execute(
                 select(FolderItem).where(
@@ -119,12 +121,15 @@ async def get_folder_items(
     page: int = Query(1, ge=1),
     per_page: int = Query(24, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     folder = await _get_folder(folder_id, db)
+    if folder.owner_id != current_user.id and current_user.role != UserRole.admin:
+        raise HTTPException(status_code=404, detail="Folder not found.")
     q = (
         select(Media)
         .join(FolderItem, FolderItem.media_id == Media.id)
-        .where(FolderItem.folder_id == folder_id, Media.is_deleted == False)  # noqa: E712
+        .where(FolderItem.folder_id == folder_id, visible_media(current_user))
         .order_by(FolderItem.added_at.desc())
     )
     total = (await db.execute(select(func.count()).select_from(q.subquery()))).scalar_one()

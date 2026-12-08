@@ -33,7 +33,11 @@ async def _update_trending_scores() -> None:
 
         updated = 0
         for row in rows:
-            age_hours = max(1.0, (now - row.created_at).total_seconds() / 3600)
+            created_at = row.created_at
+            if created_at.tzinfo is None:
+                # SQLite returns the stored UTC timestamp without its timezone.
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            age_hours = max(1.0, (now - created_at).total_seconds() / 3600)
             raw = (row.like_count * 3) + row.view_count + (row.bookmark_count * 2)
             score = round(raw / math.pow(age_hours, 1.2), 4)
             await db.execute(

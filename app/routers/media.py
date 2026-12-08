@@ -38,13 +38,14 @@ from app.models.media import (
     Report,
     Tag,
 )
-from app.models.user import AccountTier, User, UserRole
+from app.models.user import AccountTier, User
 from app.schemas.media import (
     BulkAction,
     CommentCreate,
     MediaUpdate,
     ReportCreate,
 )
+from app.services.media_access import ensure_media_access, get_accessible_media, visible_media
 from app.storage.factory import get_storage_provider
 
 log = logging.getLogger(__name__)
@@ -92,13 +93,6 @@ def _safe_filename(raw: str | None, fallback: str) -> str:
     return cleaned or fallback
 
 
-def _ensure_media_access(media: Media, current_user: User | None) -> None:
-    if media.channel_type == ChannelType.private:
-        is_admin = current_user is not None and current_user.role == UserRole.admin
-        if current_user is None or (media.owner_id != current_user.id and not is_admin):
-            raise HTTPException(status_code=403, detail="Private media requires owner authorization.")
-
-
 def _infer_file_type(mime: str | None, filename: str) -> FileType:
     if mime and mime in _MIME_TO_FILE_TYPE:
         return _MIME_TO_FILE_TYPE[mime]
@@ -135,7 +129,7 @@ async def _get_or_create_tag(name: str, db: AsyncSession) -> Tag:
 async def _build_media_response(
     media_id: int,
     db: AsyncSession,
-    viewer_user_id: int | None = None,
+    viewer: User | None,
 ) -> dict:
     result = await db.execute(
         select(Media)
@@ -149,16 +143,17 @@ async def _build_media_response(
     m = result.scalar_one_or_none()
     if not m:
         raise HTTPException(status_code=404, detail="Media not found.")
+    ensure_media_access(m, viewer)
 
     data = _serialize_media(m)
 
     # Populate viewer-specific like/bookmark flags
-    if viewer_user_id:
+    if viewer:
         liked = (await db.execute(
-            select(Like).where(Like.media_id == media_id, Like.user_id == viewer_user_id)
+            select(Like).where(Like.media_id == media_id, Like.user_id == viewer.id)
         )).scalar_one_or_none()
         bookmarked = (await db.execute(
-            select(Bookmark).where(Bookmark.media_id == media_id, Bookmark.user_id == viewer_user_id)
+            select(Bookmark).where(Bookmark.media_id == media_id, Bookmark.user_id == viewer.id)
         )).scalar_one_or_none()
         data["user_liked"] = liked is not None
         data["user_bookmarked"] = bookmarked is not None
@@ -166,7 +161,7 @@ async def _build_media_response(
     return data
 
 
-def _serialize_media(m: Media, viewer_user_id: int | None = None) -> dict:
+def _serialize_media(m: Media) -> dict:
     return {
         "id": m.id,
         "telegram_file_id": m.telegram_file_id,
@@ -222,6 +217,10 @@ async def upload_media(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    is_private = channel == "private"
+    if is_private and current_user.tier != AccountTier.paid:
+        raise HTTPException(status_code=403, detail="Private uploads require a paid account.")
+
     # ── MIME & chunked size check ───────────────────────────────────────
     mime_type = (file.content_type or mimetypes.guess_type(file.filename or "")[0] or "").lower()
     if mime_type in _BLOCKED_UPLOAD_MIMES:
@@ -242,9 +241,6 @@ async def upload_media(
         chunks.extend(chunk)
     file_bytes = bytes(chunks)
     size_mb = len(file_bytes) / 1024 / 1024
-
-    # Free users always go to public channel regardless of form field
-    is_private = (channel == "private" and current_user.tier == AccountTier.paid)
 
     log.info(
         "Upload request: user=%s file='%s' size=%.2fMB type=%s channel=%s",
@@ -318,7 +314,7 @@ async def upload_media(
             db.add(cat)
 
     await db.flush()
-    media_data = await _build_media_response(media.id, db)
+    media_data = await _build_media_response(media.id, db, current_user)
 
     log.info("Upload complete: media_id=%d title='%s'", media.id, title)
     return {
@@ -343,7 +339,9 @@ async def my_bookmarks(
     q = (
         select(Media)
         .join(Bookmark, Bookmark.media_id == Media.id)
-        .where(Bookmark.user_id == current_user.id, Media.is_deleted == False)  # noqa: E712
+        .where(Bookmark.user_id == current_user.id, visible_media(current_user))
+        .options(selectinload(Media.owner), selectinload(Media.category),
+                 selectinload(Media.tags).selectinload(MediaTag.tag))
         .order_by(Bookmark.created_at.desc())
     )
     total = (await db.execute(select(func.count()).select_from(q.subquery()))).scalar_one()
@@ -366,11 +364,7 @@ async def download_media(
     """Serve image directly from Telegram CDN when available (zero proxy).
     Falls back to live Telegram stream when fallback=true or no CDN URL.
     """
-    result = await db.execute(select(Media).where(Media.id == media_id))
-    media = result.scalar_one_or_none()
-    if not media or media.is_deleted:
-        raise HTTPException(status_code=404, detail="Media not found.")
-    _ensure_media_access(media, current_user)
+    media = await get_accessible_media(db, media_id, current_user)
 
     # Fast path — redirect directly to Telegram CDN unless fallback requested
     cdn = getattr(media, "cdn_url", None)
@@ -426,11 +420,7 @@ async def stream_media(
     current_user: User | None = Depends(get_optional_user),
 ):
     """Stream the file inline — used for in-browser video/audio playback."""
-    result = await db.execute(select(Media).where(Media.id == media_id))
-    media = result.scalar_one_or_none()
-    if not media or media.is_deleted:
-        raise HTTPException(status_code=404, detail="Media not found.")
-    _ensure_media_access(media, current_user)
+    media = await get_accessible_media(db, media_id, current_user)
 
     # Increment view count (fire-and-forget)
     media.view_count = (media.view_count or 0) + 1
@@ -471,11 +461,8 @@ async def thumb_media(
     For other types: returns a tiny placeholder SVG.
     Responses are cached aggressively by the browser.
     """
-    result = await db.execute(select(Media).where(Media.id == media_id))
-    media = result.scalar_one_or_none()
-    if not media or media.is_deleted:
-        raise HTTPException(status_code=404, detail="Media not found.")
-    _ensure_media_access(media, current_user)
+    media = await get_accessible_media(db, media_id, current_user)
+    is_private = media.channel_type == ChannelType.private
 
     # Non-image types: return a placeholder SVG immediately
     ft = str(media.file_type).split(".")[-1]
@@ -491,18 +478,18 @@ async def thumb_media(
         return Response(
             content=svg.encode(),
             media_type="image/svg+xml",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "private, no-store" if is_private else "public, max-age=86400"},
         )
 
     # Image: redirect to CDN if available, otherwise fetch and resize
     cdn = getattr(media, "cdn_url", None)
-    if cdn:
+    if cdn and not is_private:
         from fastapi.responses import RedirectResponse
         return RedirectResponse(url=cdn, status_code=302,
                                 headers={"Cache-Control": "public, max-age=86400"})
 
     # In-memory LRU thumb cache for public media (prevents repeated Telethon RPCs)
-    if media.channel_type != ChannelType.private and media_id in _THUMB_CACHE:
+    if not is_private and media_id in _THUMB_CACHE:
         cached_bytes, cached_mime = _THUMB_CACHE[media_id]
         _THUMB_CACHE.move_to_end(media_id)
         return Response(
@@ -550,7 +537,7 @@ async def thumb_media(
         out_bytes = file_bytes
         mime = media.mime_type or "image/jpeg"
 
-    if media.channel_type != ChannelType.private:
+    if not is_private:
         _THUMB_CACHE[media_id] = (out_bytes, mime)
         if len(_THUMB_CACHE) > _THUMB_CACHE_MAX:
             _THUMB_CACHE.popitem(last=False)
@@ -559,7 +546,7 @@ async def thumb_media(
         content=out_bytes,
         media_type=mime,
         headers={
-            "Cache-Control": "private, no-store" if media.channel_type == ChannelType.private else "public, max-age=86400",
+            "Cache-Control": "private, no-store" if is_private else "public, max-age=86400",
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -568,17 +555,13 @@ async def thumb_media(
 @router.get("/{media_id}")
 async def get_media(
     media_id: int,
+    response: Response,
     db: AsyncSession = Depends(get_db),
     current_user: User | None = Depends(get_optional_user),
 ):
-    data = await _build_media_response(
-        media_id, db, viewer_user_id=current_user.id if current_user else None
-    )
-    if data.get("channel_type") == ChannelType.private:
-        owner_id = (data.get("owner") or {}).get("id")
-        is_admin = current_user is not None and current_user.role == UserRole.admin
-        if current_user is None or (owner_id != current_user.id and not is_admin):
-            raise HTTPException(status_code=403, detail="Private media requires owner authorization.")
+    data = await _build_media_response(media_id, db, current_user)
+    if data["channel_type"] == ChannelType.private:
+        response.headers["Cache-Control"] = "private, no-store"
     if data["is_deleted"] and (not current_user or current_user.role != "admin"):
         raise HTTPException(status_code=404, detail="Media not found.")
 
@@ -627,7 +610,7 @@ async def update_media(
 
     db.add(media)
     await db.flush()
-    return await _build_media_response(media_id, db)
+    return await _build_media_response(media_id, db, current_user)
 
 
 @router.delete("/{media_id}", status_code=204)
@@ -659,11 +642,12 @@ async def delete_media(
 # ── Related ────────────────────────────────────────────────────────────────────
 
 @router.get("/{media_id}/related")
-async def related_media(media_id: int, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Media).where(Media.id == media_id))
-    media = result.scalar_one_or_none()
-    if not media:
-        raise HTTPException(status_code=404, detail="Media not found.")
+async def related_media(
+    media_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+):
+    media = await get_accessible_media(db, media_id, current_user)
 
     # Find related by shared tags
     tag_ids = [mt.tag_id for mt in (
@@ -677,7 +661,6 @@ async def related_media(media_id: int, db: AsyncSession = Depends(get_db)):
             .where(
                 MediaTag.tag_id.in_(tag_ids),
                 Media.id != media_id,
-                Media.is_deleted == False,  # noqa: E712
             )
             .limit(12)
         )
@@ -687,12 +670,17 @@ async def related_media(media_id: int, db: AsyncSession = Depends(get_db)):
             .where(
                 Media.category_id == media.category_id,
                 Media.id != media_id,
-                Media.is_deleted == False,  # noqa: E712
             )
             .limit(12)
         )
 
-    related = (await db.execute(related_q)).scalars().all()
+    related = (await db.scalars(
+        related_q.where(visible_media(current_user)).options(
+            selectinload(Media.owner),
+            selectinload(Media.category),
+            selectinload(Media.tags).selectinload(MediaTag.tag),
+        )
+    )).unique().all()
     return [_serialize_media(m) for m in related]
 
 
@@ -704,6 +692,7 @@ async def like_media(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await get_accessible_media(db, media_id, current_user)
     existing = (
         await db.execute(
             select(Like).where(Like.user_id == current_user.id, Like.media_id == media_id)
@@ -748,6 +737,7 @@ async def bookmark_media(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await get_accessible_media(db, media_id, current_user)
     existing = (
         await db.execute(
             select(Bookmark).where(
@@ -798,6 +788,7 @@ async def add_comment(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await get_accessible_media(db, media_id, current_user)
     comment = Comment(
         user_id=current_user.id,
         media_id=media_id,
@@ -828,8 +819,10 @@ async def get_comments(
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
 ):
     from sqlalchemy import func
+    await get_accessible_media(db, media_id, current_user)
     q = (
         select(Comment, User)
         .join(User, Comment.user_id == User.id)
@@ -881,6 +874,7 @@ async def report_media(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await get_accessible_media(db, media_id, current_user)
     db.add(Report(reporter_id=current_user.id, media_id=media_id, reason=payload.reason))
     return {"reported": True}
 

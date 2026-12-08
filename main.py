@@ -16,6 +16,7 @@ from app.jobs.scheduler import start_scheduler, stop_scheduler
 from app.routers import auth, users, media, feed, search, collections, folders, tags, admin
 from app.routers import keys, public_api
 from app.routers.channels import bootstrap_public_channels, sync_all_active_channels
+from app.services.media_access import visible_media
 
 settings = get_settings()
 logging.basicConfig(
@@ -100,6 +101,12 @@ app.add_middleware(
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     resp = await call_next(request)
+    if (
+        request.url.path.startswith("/api/")
+        and resp.headers.get("Content-Type", "").startswith("application/json")
+        and ("Authorization" in request.headers or "X-API-Key" in request.headers)
+    ):
+        resp.headers["Cache-Control"] = "private, no-store"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
@@ -156,7 +163,7 @@ async def sync_status():
     from app.models.media import Media
     async with async_session_factory() as db:
         channels = (await db.execute(_sel(TelegramChannel).where(TelegramChannel.is_active == True))).scalars().all()
-        total = (await db.execute(_sel(_func.count(Media.id)).where(Media.is_deleted == False))).scalar() or 0
+        total = (await db.execute(_sel(_func.count(Media.id)).where(visible_media()))).scalar() or 0
     return {
         "total_images": total,
         "channels": [
@@ -179,7 +186,7 @@ async def sync_stream():
             try:
                 async with async_session_factory() as db:
                     channels = (await db.execute(_sel(TelegramChannel).where(TelegramChannel.is_active == True))).scalars().all()
-                    total = (await db.execute(_sel(_func.count(Media.id)).where(Media.is_deleted == False))).scalar() or 0
+                    total = (await db.execute(_sel(_func.count(Media.id)).where(visible_media()))).scalar() or 0
                 payload = {
                     "total_images": total,
                     "channels": [{"username": c.username, "title": c.title or c.username, "image_count": c.image_count or 0} for c in channels]

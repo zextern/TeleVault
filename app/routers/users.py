@@ -10,6 +10,7 @@ from app.database import get_db
 from app.models.media import Media
 from app.models.user import Follow, User
 from app.schemas.user import FollowStatus, UserPublic
+from app.services.media_access import visible_media
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -39,7 +40,7 @@ async def get_user_media(
 
     q = (
         select(Media)
-        .where(Media.owner_id == user.id, Media.is_deleted == False)  # noqa: E712
+        .where(Media.owner_id == user.id, visible_media(current_user))
         .order_by(Media.created_at.desc())
     )
 

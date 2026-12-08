@@ -4,11 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import get_current_user
+from app.auth import get_current_user, get_optional_user
 from app.database import get_db
 from app.models.collection import Collection, CollectionItem
 from app.models.media import Media
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.schemas.collection import (
     CollectionCreate,
     CollectionItemAdd,
@@ -16,6 +16,7 @@ from app.schemas.collection import (
     CollectionReorder,
     CollectionUpdate,
 )
+from app.services.media_access import get_accessible_media, visible_media
 
 router = APIRouter(prefix="/collections", tags=["collections"])
 
@@ -26,6 +27,21 @@ async def _get_collection(cid: int, db: AsyncSession) -> Collection:
     if not col:
         raise HTTPException(status_code=404, detail="Collection not found.")
     return col
+
+
+async def _readable_collection(cid: int, db: AsyncSession, viewer: User | None) -> Collection:
+    col = await _get_collection(cid, db)
+    if not col.is_public and (viewer is None or (viewer.id != col.owner_id and viewer.role != UserRole.admin)):
+        raise HTTPException(status_code=404, detail="Collection not found.")
+    return col
+
+
+def _collection_media(collection_id: int, viewer: User | None):
+    return (
+        select(Media)
+        .join(CollectionItem, CollectionItem.media_id == Media.id)
+        .where(CollectionItem.collection_id == collection_id, visible_media(viewer))
+    )
 
 
 @router.post("", response_model=CollectionOut, status_code=201)
@@ -69,8 +85,15 @@ async def my_collections(
 
 
 @router.get("/{collection_id}", response_model=CollectionOut)
-async def get_collection(collection_id: int, db: AsyncSession = Depends(get_db)):
-    return CollectionOut.model_validate(await _get_collection(collection_id, db))
+async def get_collection(
+    collection_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
+):
+    col = await _readable_collection(collection_id, db, current_user)
+    media = _collection_media(collection_id, current_user)
+    count = await db.scalar(select(func.count()).select_from(media.subquery()))
+    return CollectionOut.model_validate(col).model_copy(update={"item_count": count})
 
 
 @router.put("/{collection_id}", response_model=CollectionOut)
@@ -118,6 +141,7 @@ async def add_item(
     if col.owner_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not your collection.")
 
+    await get_accessible_media(db, payload.media_id, current_user)
     existing = (
         await db.execute(
             select(CollectionItem).where(
@@ -200,18 +224,14 @@ async def get_collection_items(
     page: int = Query(1, ge=1),
     per_page: int = Query(24, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
 ):
-    col = await _get_collection(collection_id, db)
-    q = (
-        select(Media)
-        .join(CollectionItem, CollectionItem.media_id == Media.id)
-        .where(CollectionItem.collection_id == collection_id)
-        .order_by(CollectionItem.position.asc())
-    )
+    col = await _readable_collection(collection_id, db, current_user)
+    q = _collection_media(collection_id, current_user).order_by(CollectionItem.position.asc())
     total = (await db.execute(select(func.count()).select_from(q.subquery()))).scalar_one()
     items = (await db.execute(q.offset((page - 1) * per_page).limit(per_page))).scalars().all()
     return {
-        "collection": CollectionOut.model_validate(col),
+        "collection": CollectionOut.model_validate(col).model_copy(update={"item_count": total}),
         "total": total,
         "page": page,
         "per_page": per_page,

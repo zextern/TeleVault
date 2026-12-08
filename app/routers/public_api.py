@@ -13,6 +13,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
@@ -24,7 +25,8 @@ from app.api_key_auth import require_api_key, require_pro_key, require_starter_k
 from app.config import get_settings
 from app.database import get_db
 from app.models.api_key import ApiKey, FileCache, Webhook
-from app.models.media import FileType, Media, MediaTag, Tag
+from app.models.media import ChannelType, FileType, Media, MediaTag, Tag
+from app.routers.channels import sync_all_active_channels
 from app.storage.factory import get_storage_provider
 
 log = logging.getLogger(__name__)
@@ -71,9 +73,10 @@ async def _get_or_build_cdn_url(
     3. If miss or expired: attempt to push to Cloudflare, store result.
     Returns None if Cloudflare is not configured.
     """
-    if not media.telegram_file_id:
+    if media.channel_type == ChannelType.private:
         return None
 
+    cache_key = f"media:{media.id}"
     cf_account = getattr(settings, "cloudflare_account_id", None)
     cf_token = getattr(settings, "cloudflare_api_token", None)
     if not cf_account or not cf_token:
@@ -82,15 +85,15 @@ async def _get_or_build_cdn_url(
 
     # ── Cache lookup ──────────────────────────────────────────────
     cached = (await db.execute(
-        select(FileCache).where(FileCache.file_id == media.telegram_file_id)
+        select(FileCache).where(FileCache.file_id == cache_key)
     )).scalar_one_or_none()
 
     if cached and not cached.is_expired():
-        log.debug("CDN cache HIT: file_id=%s", media.telegram_file_id)
+        log.debug("CDN cache HIT: media_id=%s", media.id)
         return cached.cdn_url
 
     # ── Cache miss — download from Telegram, push to CF ──────────
-    log.info("CDN cache MISS: file_id=%s — fetching from Telegram", media.telegram_file_id)
+    log.info("CDN cache MISS: media_id=%s — fetching from Telegram", media.id)
     storage = get_storage_provider()
     try:
         file_bytes = await storage.download_file(
@@ -125,12 +128,12 @@ async def _get_or_build_cdn_url(
         db.add(cached)
     else:
         db.add(FileCache(
-            file_id=media.telegram_file_id,
+            file_id=cache_key,
             cdn_url=cdn_url,
             ttl_seconds=ttl,
         ))
 
-    log.info("CDN cache STORED: file_id=%s ttl=%ds", media.telegram_file_id, ttl)
+    log.info("CDN cache STORED: media_id=%s ttl=%ds", media.id, ttl)
     return cdn_url
 
 
@@ -284,6 +287,9 @@ async def v1_get_file(
     media = result.scalar_one_or_none()
     if not media:
         raise HTTPException(status_code=404, detail="File not found.")
+    is_private = media.channel_type == ChannelType.private
+    if is_private and media.owner_id != api_key.user_id:
+        raise HTTPException(status_code=404, detail="File not found.")
 
     cdn_url = await _get_or_build_cdn_url(media, db)
     if cdn_url:
@@ -302,7 +308,7 @@ async def v1_get_file(
     return Response(
         content=file_bytes,
         media_type=media.mime_type or "application/octet-stream",
-        headers={"Cache-Control": "public, max-age=3600"},
+        headers={"Cache-Control": "private, no-store" if is_private else "public, max-age=3600"},
     )
 
 
@@ -330,7 +336,7 @@ async def v1_delete_file(
 
     # Invalidate CDN cache
     cached = (await db.execute(
-        select(FileCache).where(FileCache.file_id == media.telegram_file_id)
+        select(FileCache).where(FileCache.file_id == f"media:{media.id}")
     )).scalar_one_or_none()
     if cached:
         await db.delete(cached)
@@ -396,19 +402,18 @@ async def v1_list_files(
 async def v1_channel_sync(
     background_tasks: BackgroundTasks,
     api_key: ApiKey = Depends(require_pro_key),
-    db: AsyncSession = Depends(get_db),
 ):
-    """Pro-only: Trigger a Telegram channel sync in the background."""
-    job_id = f"sync_{api_key.user_id}_{int(datetime.now(timezone.utc).timestamp())}"
+    """Queue a sync of the gallery's active public channels with a Pro key."""
+    job_id = f"sync_{api_key.user_id}_{uuid4().hex}"
     background_tasks.add_task(_run_channel_sync, job_id, api_key.user_id)
     return {"job_id": job_id, "status": "queued", "message": "Sync started in background."}
 
 
 async def _run_channel_sync(job_id: str, user_id: int) -> None:
-    """Placeholder for channel sync logic — extend as needed."""
     log.info("Channel sync started: job_id=%s user_id=%d", job_id, user_id)
-    # TODO: implement channel → DB sync logic here
-    log.info("Channel sync complete: job_id=%s", job_id)
+    result = await sync_all_active_channels(limit_per_channel=120)
+    log.info("Channel sync finished: job_id=%s synced=%d channels=%d",
+             job_id, result["synced"], result["channels"])
 
 
 # ── GET /v1/storage/stats ──────────────────────────────────────────────────────

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
@@ -23,6 +25,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/channels", tags=["channels"])
 ROOT = Path(__file__).resolve().parents[2]
 CHANNELS_FILE = ROOT / "channels.json"
+_sync_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
 
 def _normalize_channel_username(raw: str) -> str:
@@ -171,8 +174,8 @@ async def sync_all_active_channels(limit_per_channel: int = 200) -> dict:
     synced = 0
     for channel in channels:
         try:
-            await _do_sync(channel.id, limit=limit_per_channel)
-            synced += 1
+            if await _do_sync(channel.id, limit=limit_per_channel):
+                synced += 1
         except Exception as exc:
             log.warning("Bulk sync failed for @%s: %s", channel.username, exc)
 
@@ -402,7 +405,13 @@ async def sync_channel(
     return {"message": f"Sync started for @{ch.username}. Images will appear shortly."}
 
 
-async def _do_sync(channel_id: int, limit: int = 200):
+async def _do_sync(channel_id: int, limit: int = 200) -> bool:
+    lock = _sync_locks.setdefault(channel_id, asyncio.Lock())
+    async with lock:
+        return await _sync_channel(channel_id, limit)
+
+
+async def _sync_channel(channel_id: int, limit: int) -> bool:
     from app.database import async_session_factory
     from app.models.user import User as UserModel
 
@@ -411,7 +420,7 @@ async def _do_sync(channel_id: int, limit: int = 200):
             await db.execute(select(TelegramChannel).where(TelegramChannel.id == channel_id))
         ).scalar_one_or_none()
         if not ch or not ch.is_active:
-            return
+            return False
 
         storage = get_storage_provider()
         try:
@@ -427,7 +436,7 @@ async def _do_sync(channel_id: int, limit: int = 200):
                 ch.is_active = False
                 await db.commit()
                 log.info("Deactivated unreachable channel @%s", ch.username)
-            return
+            return False
 
         try:
             client = await storage._get_client()
@@ -453,20 +462,31 @@ async def _do_sync(channel_id: int, limit: int = 200):
         ).scalar_one_or_none()
         owner_id = admin.id if admin else 1
 
+        # Telegram message IDs are local to a channel. The registered source
+        # stays stable when a sync gains or loses access to Telethon.
+        existing_media = (await db.scalars(
+            select(Media)
+            .where(
+                Media.source_channel_id == channel_id,
+                Media.telegram_message_id.in_({img["message_id"] for img in images}),
+            )
+            .order_by(Media.is_deleted, Media.id)
+        )).all()
+        media_by_message = {}
+        for media in existing_media:
+            media_by_message.setdefault(media.telegram_message_id, media)
+
         for img in images:
-            dup = (
-                await db.execute(
-                    select(Media).where(
-                        Media.telegram_message_id == img["message_id"],
-                        Media.telegram_channel_id == img["channel_id"],
-                    )
-                )
-            ).scalar_one_or_none()
+            message_id = img["message_id"]
+            telegram_channel_id = img["channel_id"] or ch.channel_id or 0
+            dup = media_by_message.get(message_id)
             if dup:
+                if telegram_channel_id:
+                    dup.telegram_channel_id = telegram_channel_id
                 if img.get("cdn_url") and dup.cdn_url != img["cdn_url"]:
                     dup.cdn_url = img["cdn_url"]
                     dup.thumbnail = img["cdn_url"]
-                last_msg_id = max(last_msg_id, img["message_id"])
+                last_msg_id = max(last_msg_id, message_id)
                 continue
 
             caption = img.get("caption") or f"From @{ch.username}"
@@ -474,7 +494,7 @@ async def _do_sync(channel_id: int, limit: int = 200):
             desc = caption if len(caption) > 120 else None
 
             if is_spam_or_ad(title, desc):
-                last_msg_id = max(last_msg_id, img["message_id"])
+                last_msg_id = max(last_msg_id, message_id)
                 continue
 
             cdn = img.get("cdn_url")          # direct CDN URL (HTML scrape path)
@@ -493,9 +513,9 @@ async def _do_sync(channel_id: int, limit: int = 200):
             # If we have a CDN URL, use it as thumbnail too so the feed card
             # shows the real image immediately — no proxy, no Telethon download.
             media = Media(
-                telegram_file_id=str(img["message_id"]),
-                telegram_message_id=img["message_id"],
-                telegram_channel_id=img["channel_id"],
+                telegram_file_id=str(message_id),
+                telegram_message_id=message_id,
+                telegram_channel_id=telegram_channel_id,
                 channel_type=ChannelType.public,
                 category_id=media_cat_id,
                 title=title,
@@ -511,8 +531,9 @@ async def _do_sync(channel_id: int, limit: int = 200):
                 source_channel_id=channel_id,
             )
             db.add(media)
+            media_by_message[message_id] = media
             imported += 1
-            last_msg_id = max(last_msg_id, img["message_id"])
+            last_msg_id = max(last_msg_id, message_id)
 
         await db.flush()
         real_count = (
@@ -533,3 +554,4 @@ async def _do_sync(channel_id: int, limit: int = 200):
             ch.username, imported,
             sum(1 for img in images if img.get("cdn_url")),
         )
+        return True

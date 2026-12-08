@@ -6,10 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import require_admin
+from app.auth import get_optional_user, require_admin
 from app.database import get_db
-from app.models.media import Category, Tag
+from app.models.media import Category, Media, MediaTag, Tag
 from app.models.user import User
+from app.services.media_access import visible_media
 
 tags_router = APIRouter(prefix="/tags")
 categories_router = APIRouter(prefix="/categories")
@@ -21,15 +22,26 @@ def _slugify(s: str) -> str:
 
 # ── Tags ───────────────────────────────────────────────────────────────────────
 
+def public_tags_query():
+    return (
+        select(Tag.id, Tag.name, Tag.slug, func.count(Media.id).label("media_count"))
+        .join(MediaTag, MediaTag.tag_id == Tag.id)
+        .join(Media, Media.id == MediaTag.media_id)
+        .where(visible_media())
+        .group_by(Tag.id, Tag.name, Tag.slug)
+        .order_by(func.count(Media.id).desc(), Tag.id)
+    )
+
+
 @tags_router.get("")
 async def list_tags(
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
-    q = select(Tag).order_by(Tag.media_count.desc())
+    q = public_tags_query()
     total = (await db.execute(select(func.count()).select_from(q.subquery()))).scalar_one()
-    tags = (await db.execute(q.offset((page - 1) * per_page).limit(per_page))).scalars().all()
+    tags = (await db.execute(q.offset((page - 1) * per_page).limit(per_page))).all()
     return {
         "total": total,
         "page": page,
@@ -45,8 +57,8 @@ async def get_tag(
     page: int = Query(1, ge=1),
     per_page: int = Query(24, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
+    current_user: User | None = Depends(get_optional_user),
 ):
-    from app.models.media import Media, MediaTag
     tag = (
         await db.execute(select(Tag).where(Tag.slug == slug))
     ).scalar_one_or_none()
@@ -56,14 +68,16 @@ async def get_tag(
     q = (
         select(Media)
         .join(MediaTag, MediaTag.media_id == Media.id)
-        .where(MediaTag.tag_id == tag.id, Media.is_deleted == False)  # noqa: E712
+        .where(MediaTag.tag_id == tag.id, visible_media(current_user))
         .order_by(Media.created_at.desc())
     )
     total = (await db.execute(select(func.count()).select_from(q.subquery()))).scalar_one()
+    if not total:
+        raise HTTPException(status_code=404, detail="Tag not found.")
     items = (await db.execute(q.offset((page - 1) * per_page).limit(per_page))).scalars().all()
 
     return {
-        "tag": {"id": tag.id, "name": tag.name, "slug": tag.slug, "count": tag.media_count},
+        "tag": {"id": tag.id, "name": tag.name, "slug": tag.slug, "count": total},
         "total": total,
         "page": page,
         "per_page": per_page,
@@ -88,7 +102,6 @@ async def delete_tag(
 
 @categories_router.get("")
 async def list_categories(db: AsyncSession = Depends(get_db)):
-    from app.models.media import Media
     q = (
         select(
             Category.id,
@@ -98,7 +111,7 @@ async def list_categories(db: AsyncSession = Depends(get_db)):
             Category.icon,
             func.count(Media.id).label("media_count"),
         )
-        .outerjoin(Media, (Media.category_id == Category.id) & (Media.is_deleted == False))  # noqa: E712
+        .outerjoin(Media, (Media.category_id == Category.id) & visible_media())
         .group_by(Category.id)
         .order_by(Category.name.asc())
     )
@@ -117,7 +130,6 @@ async def get_category(
     per_page: int = Query(24, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
-    from app.models.media import Media
     cat = (
         await db.execute(select(Category).where(Category.slug == slug))
     ).scalar_one_or_none()
@@ -126,7 +138,7 @@ async def get_category(
 
     q = (
         select(Media)
-        .where(Media.category_id == cat.id, Media.is_deleted == False)  # noqa: E712
+        .where(Media.category_id == cat.id, visible_media())
         .order_by(Media.created_at.desc())
     )
     total = (await db.execute(select(func.count()).select_from(q.subquery()))).scalar_one()

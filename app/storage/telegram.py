@@ -8,6 +8,7 @@ from typing import Any
 
 from telethon import TelegramClient
 from telethon.tl.types import (
+    Channel,
     DocumentAttributeFilename,
     DocumentAttributeImageSize,
     DocumentAttributeVideo,
@@ -340,22 +341,28 @@ class TelegramStorageProvider(StorageProvider):
         mime_type: str | None = None,
         is_private: bool = False,
     ) -> StorageResult:
-        client = await self._get_client()
-
-        # ── choose channel ──────────────────────────────────────────────
-        if is_private and settings.telegram_private_channel_id:
-            channel_id = settings.telegram_private_channel_id
-            channel_type = "private"
-        else:
-            # Always fall back to public channel
-            channel_id = settings.telegram_public_channel_id
-            channel_type = "public"
-
+        channel_type = "private" if is_private else "public"
+        channel_id = (
+            settings.telegram_private_channel_id if is_private else settings.telegram_public_channel_id
+        )
         if not channel_id:
             raise RuntimeError(
-                "No Telegram channel configured. "
-                "Set TELEGRAM_PUBLIC_CHANNEL_ID in .env"
+                f"No {channel_type} Telegram channel configured. "
+                f"Set TELEGRAM_{channel_type.upper()}_CHANNEL_ID in .env"
             )
+        if is_private and channel_id == settings.telegram_public_channel_id:
+            raise RuntimeError("Private uploads require a separate Telegram channel.")
+
+        client = await self._get_client()
+        destination = channel_id
+        if is_private:
+            destination = await client.get_entity(channel_id)
+            if (
+                not isinstance(destination, Channel)
+                or destination.username
+                or any(alias.active for alias in (destination.usernames or []))
+            ):
+                raise RuntimeError("Private uploads require a Telegram channel without a public username.")
 
         if not mime_type:
             mime_type, _ = mimetypes.guess_type(filename)
@@ -382,7 +389,7 @@ class TelegramStorageProvider(StorageProvider):
         try:
             message: Message = await asyncio.wait_for(
                 client.send_file(
-                    channel_id,
+                    destination,
                     buf,
                     caption=f"#televault {filename}",
                     force_document=force_document,

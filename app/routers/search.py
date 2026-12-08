@@ -7,6 +7,7 @@ from sqlalchemy.orm import selectinload
 
 from app.database import get_db
 from app.models.media import Category, ChannelType, FileType, Media, MediaTag, Tag
+from app.routers.tags import public_tags_query
 from app.models.user import User
 
 router = APIRouter(prefix="/search", tags=["search"])
@@ -106,12 +107,11 @@ async def tag_autocomplete(
 ):
     tags = (
         await db.execute(
-            select(Tag)
+            public_tags_query()
             .where(Tag.name.ilike(f"%{q}%"))
-            .order_by(Tag.media_count.desc())
             .limit(10)
         )
-    ).scalars().all()
+    ).all()
     return [{"id": t.id, "name": t.name, "slug": t.slug, "count": t.media_count} for t in tags]
 
 
