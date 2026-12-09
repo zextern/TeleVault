@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.api_key import ApiKey
+from app.models.user import User
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +56,8 @@ def make_api_key_dep(required_tier: str | None = None):
     ) -> ApiKey:
         key_hash = ApiKey.hash_key(x_api_key)
         result = await db.execute(
-            select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.is_active == True)  # noqa: E712
+            select(ApiKey).join(User, User.id == ApiKey.user_id)
+            .where(ApiKey.key_hash == key_hash, ApiKey.is_active.is_(True), User.is_active.is_(True))
         )
         api_key = result.scalar_one_or_none()
 

@@ -9,7 +9,6 @@ Pagination:     Cursor-based (keyset), never offset.
 Caching:        File fetches check file_cache table before hitting Telegram.
 """
 
-import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -26,6 +25,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.models.api_key import ApiKey, FileCache, Webhook
 from app.models.media import ChannelType, FileType, Media, MediaTag, Tag
+from app.services.uploads import read_upload, SAFE_INLINE_MIMES
 from app.routers.channels import sync_all_active_channels
 from app.storage.photo_proxy import telegram_photo_response
 from app.storage.factory import get_storage_provider
@@ -159,42 +159,12 @@ async def _push_to_cloudflare(
     return data["result"]["variants"][0]  # First variant URL
 
 
-async def _fire_webhooks(
-    user_id: int,
-    event_type: str,
-    payload: dict,
-    db: AsyncSession,
-) -> None:
-    """Fire active webhooks for a user+event combo in the background."""
-    result = await db.execute(
-        select(Webhook).where(
-            Webhook.user_id == user_id,
-            Webhook.event_type == event_type,
-            Webhook.is_active == True,  # noqa: E712
-        )
-    )
-    hooks = result.scalars().all()
-    if not hooks:
-        return
-
-    async def _post(url: str) -> None:
-        try:
-            async with httpx.AsyncClient(timeout=10) as c:
-                await c.post(url, json={"event": event_type, **payload})
-        except Exception as exc:
-            log.warning("Webhook delivery failed [%s]: %s", url, exc)
-
-    await asyncio.gather(*[_post(h.url) for h in hooks], return_exceptions=True)
-
-
 # ── POST /v1/upload ────────────────────────────────────────────────────────────
 
 from fastapi import File, Form, UploadFile
-import mimetypes
 
-@router.post("/upload", status_code=201)
+@router.post("/upload", status_code=201, max_body_size=settings.max_upload_request_bytes)
 async def v1_upload(
-    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     title: str = Form(...),
     description: str | None = Form(None),
@@ -202,15 +172,7 @@ async def v1_upload(
     db: AsyncSession = Depends(get_db),
 ):
     """Upload a file to Telegram. Returns file metadata immediately."""
-    file_bytes = await file.read()
-    size_mb = len(file_bytes) / 1024 / 1024
-    if len(file_bytes) > settings.max_upload_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File too large ({size_mb:.1f} MB). Max {settings.max_upload_size_mb} MB.",
-        )
-
-    mime_type = file.content_type or mimetypes.guess_type(file.filename or "")[0]
+    file_bytes, mime_type, file_type = await read_upload(file)
     is_private = False  # API key uploads always go to public channel by default
 
     storage = get_storage_provider()
@@ -227,11 +189,6 @@ async def v1_upload(
         log.error("v1 upload failed: %s", exc, exc_info=True)
         raise HTTPException(status_code=502, detail=f"Upload failed: {exc}")
 
-    from app.models.media import FileType
-    from app.routers.media import _infer_file_type
-    file_type = _infer_file_type(mime_type, file.filename or "file")
-
-    from app.models.media import Media
     media = Media(
         telegram_file_id=result.telegram_file_id,
         telegram_message_id=result.telegram_message_id,
@@ -251,12 +208,6 @@ async def v1_upload(
     )
     db.add(media)
     await db.flush()
-
-    # Fire upload webhooks in background
-    background_tasks.add_task(
-        _fire_webhooks, api_key.user_id, "upload",
-        {"media_id": media.id, "title": title}, db
-    )
 
     return {
         "success": True,
@@ -311,7 +262,10 @@ async def v1_get_file(
     return Response(
         content=file_bytes,
         media_type=media.mime_type or "application/octet-stream",
-        headers={"Cache-Control": "private, no-store" if is_private or media.file_type in _IMAGE_TYPES else "public, max-age=3600"},
+        headers={
+            "Content-Disposition": "inline" if media.mime_type in SAFE_INLINE_MIMES else "attachment",
+            "Cache-Control": "private, no-store" if is_private or media.file_type in _IMAGE_TYPES else "public, max-age=3600",
+        },
     )
 
 
@@ -320,7 +274,6 @@ async def v1_get_file(
 @router.delete("/file/{media_id}", status_code=204)
 async def v1_delete_file(
     media_id: int,
-    background_tasks: BackgroundTasks,
     api_key: ApiKey = Depends(require_api_key),
     db: AsyncSession = Depends(get_db),
 ):
@@ -343,11 +296,6 @@ async def v1_delete_file(
     )).scalar_one_or_none()
     if cached:
         await db.delete(cached)
-
-    # Fire delete webhook in background
-    background_tasks.add_task(
-        _fire_webhooks, api_key.user_id, "delete", {"media_id": media_id}, db
-    )
 
 
 # ── GET /v1/files ──────────────────────────────────────────────────────────────
@@ -465,37 +413,9 @@ async def v1_storage_stats(
 
 # ── POST /v1/webhooks/register ─────────────────────────────────────────────────
 
-@router.post("/webhooks/register", status_code=201)
-async def v1_register_webhook(
-    url: str,
-    event_type: str,
-    api_key: ApiKey = Depends(require_starter_key),
-    db: AsyncSession = Depends(get_db),
-):
-    """
-    Register a webhook URL for upload | delete | sync events.
-    Requires Starter or Pro tier.
-    """
-    valid_events = {"upload", "delete", "sync"}
-    if event_type not in valid_events:
-        raise HTTPException(
-            status_code=400,
-            detail=f"event_type must be one of: {', '.join(valid_events)}",
-        )
-    if not url.startswith("https://"):
-        raise HTTPException(status_code=400, detail="Webhook URL must use HTTPS.")
-
-    hook = Webhook(user_id=api_key.user_id, url=url, event_type=event_type)
-    db.add(hook)
-    await db.flush()
-    await db.refresh(hook)
-
-    return {
-        "id": hook.id,
-        "url": hook.url,
-        "event_type": hook.event_type,
-        "created_at": hook.created_at.isoformat(),
-    }
+@router.post("/webhooks/register", status_code=403)
+async def v1_register_webhook(api_key: ApiKey = Depends(require_starter_key)):
+    raise HTTPException(403, "Outbound webhooks are disabled.")
 
 
 @router.get("/webhooks")
@@ -508,7 +428,8 @@ async def v1_list_webhooks(
         select(Webhook).where(Webhook.user_id == api_key.user_id, Webhook.is_active == True)  # noqa: E712
     )
     hooks = result.scalars().all()
-    return {"items": [{"id": h.id, "url": h.url, "event_type": h.event_type} for h in hooks]}
+    return {"delivery_enabled": False,
+            "items": [{"id": h.id, "url": h.url, "event_type": h.event_type} for h in hooks]}
 
 
 @router.delete("/webhooks/{webhook_id}", status_code=204)

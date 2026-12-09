@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.formparsers import MultiPartParser
 
 from app.config import get_settings
 from app.database import init_db
@@ -17,6 +18,7 @@ from app.routers import auth, users, media, feed, search, collections, folders, 
 from app.routers import keys, public_api
 from app.routers.channels import bootstrap_public_channels, sync_all_active_channels
 from app.services.media_access import visible_media
+from app.services.request_limits import UploadConcurrencyLimit
 
 settings = get_settings()
 logging.basicConfig(
@@ -35,8 +37,6 @@ async def lifespan(app: FastAPI):
     # Startup
     log.info("TeleVault starting up ...")
     if not settings.debug:
-        if settings.secret_key == "dev-secret-key-change-in-production" or len(settings.secret_key) < 32:
-            raise RuntimeError("Insecure SECRET_KEY configured for production startup.")
         if settings.admin_password == "ChangeMe123!":
             log.warning("Default ADMIN_PASSWORD is active; change ADMIN_PASSWORD in .env.")
     await init_db()
@@ -80,15 +80,19 @@ async def _bootstrap_admin() -> None:
 
 # â”€â”€ App â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+# The request body limit bounds memory before multipart parsing can spill photos to disk.
+MultiPartParser.spool_max_size = settings.max_upload_request_bytes
 app = FastAPI(
+    max_body_size=1024 * 1024,
     title="TeleVault API",
-    description="Telegram-backed media platform with REST API, API keys, CDN cache, and webhooks.",
+    description="Telegram-backed media platform with REST API, API keys and on-demand media delivery.",
     version="3.0.0",
     lifespan=lifespan,
     docs_url="/api/docs" if settings.debug else None,
     redoc_url="/api/redoc" if settings.debug else None,
 )
 
+app.add_middleware(UploadConcurrencyLimit)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -110,7 +114,9 @@ async def add_security_headers(request: Request, call_next):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    if not request.url.path.startswith(("/api/docs", "/api/redoc")):
+    if request.url.path.startswith(("/api/media/", "/api/v1/file/")):
+        resp.headers["Content-Security-Policy"] = "sandbox; default-src 'none'; frame-ancestors 'none'"
+    elif not request.url.path.startswith(("/api/docs", "/api/redoc")):
         resp.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             "img-src 'self' data: https://*.telesco.pe; "

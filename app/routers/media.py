@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import io
 import logging
-import mimetypes
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +18,8 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response, StreamingResponse
+from PIL import Image
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -44,6 +46,7 @@ from app.schemas.media import (
     MediaUpdate,
     ReportCreate,
 )
+from app.services.uploads import MAX_PREVIEW_PIXELS, SAFE_INLINE_MIMES, read_upload
 from app.services.media_access import ensure_media_access, get_accessible_media, visible_media
 from app.storage.photo_proxy import telegram_photo_response
 from app.storage.factory import get_storage_provider
@@ -52,61 +55,10 @@ log = logging.getLogger(__name__)
 settings = get_settings()
 router = APIRouter(prefix="/media", tags=["media"])
 
-_MIME_TO_FILE_TYPE: dict[str, FileType] = {
-    "image/jpeg": FileType.image,
-    "image/png": FileType.image,
-    "image/webp": FileType.image,
-    "image/bmp": FileType.image,
-    "image/gif": FileType.gif,
-    "video/mp4": FileType.video,
-    "video/mpeg": FileType.video,
-    "video/quicktime": FileType.video,
-    "video/x-msvideo": FileType.video,
-    "video/webm": FileType.video,
-    "video/x-matroska": FileType.video,
-    "audio/mpeg": FileType.audio,
-    "audio/ogg": FileType.audio,
-    "audio/wav": FileType.audio,
-    "application/pdf": FileType.pdf,
-    "application/zip": FileType.zip,
-    "application/x-zip-compressed": FileType.zip,
-    "application/msword": FileType.document,
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": FileType.document,
-}
-
-
-_SAFE_INLINE_MIMES: frozenset[str] = frozenset({
-    "image/jpeg", "image/png", "image/webp", "image/bmp", "image/gif",
-    "video/mp4", "video/webm", "audio/mpeg", "audio/ogg", "audio/wav",
-})
-_BLOCKED_UPLOAD_MIMES: frozenset[str] = frozenset({
-    "image/svg+xml", "text/html", "application/xhtml+xml",
-    "application/javascript", "text/javascript",
-})
-
-
 def _safe_filename(raw: str | None, fallback: str) -> str:
     base = Path(raw or fallback).name
     cleaned = re.sub(r'["\\\r\n;]', "_", base).strip()
     return cleaned or fallback
-
-
-def _infer_file_type(mime: str | None, filename: str) -> FileType:
-    if mime and mime in _MIME_TO_FILE_TYPE:
-        return _MIME_TO_FILE_TYPE[mime]
-    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    mapping = {
-        "jpg": FileType.image, "jpeg": FileType.image, "png": FileType.image,
-        "webp": FileType.image, "bmp": FileType.image,
-        "gif": FileType.gif,
-        "mp4": FileType.video, "avi": FileType.video, "mkv": FileType.video,
-        "mov": FileType.video, "webm": FileType.video,
-        "mp3": FileType.audio, "wav": FileType.audio, "ogg": FileType.audio,
-        "pdf": FileType.pdf,
-        "zip": FileType.zip, "rar": FileType.zip, "7z": FileType.zip,
-        "doc": FileType.document, "docx": FileType.document, "txt": FileType.document,
-    }
-    return mapping.get(ext, FileType.other)
 
 
 def _slugify(s: str) -> str:
@@ -204,7 +156,7 @@ def _serialize_media(m: Media) -> dict:
 
 # ── Upload ─────────────────────────────────────────────────────────────────────
 
-@router.post("/upload", status_code=201)
+@router.post("/upload", status_code=201, max_body_size=settings.max_upload_request_bytes)
 async def upload_media(
     file: UploadFile = File(...),
     title: str = Form(...),
@@ -219,25 +171,7 @@ async def upload_media(
     if is_private and current_user.tier != AccountTier.paid:
         raise HTTPException(status_code=403, detail="Private uploads require a paid account.")
 
-    # ── MIME & chunked size check ───────────────────────────────────────
-    mime_type = (file.content_type or mimetypes.guess_type(file.filename or "")[0] or "").lower()
-    if mime_type in _BLOCKED_UPLOAD_MIMES:
-        raise HTTPException(status_code=415, detail="Unsupported or unsafe file type.")
-    file_type = _infer_file_type(mime_type, file.filename or "file")
-
-    chunks = bytearray()
-    chunk_size = 1024 * 1024
-    while True:
-        chunk = await file.read(chunk_size)
-        if not chunk:
-            break
-        if len(chunks) + len(chunk) > settings.max_upload_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"File too large. Max {settings.max_upload_size_mb} MB.",
-            )
-        chunks.extend(chunk)
-    file_bytes = bytes(chunks)
+    file_bytes, mime_type, file_type = await read_upload(file)
     size_mb = len(file_bytes) / 1024 / 1024
 
     log.info(
@@ -390,7 +324,7 @@ async def download_media(
             media.thumbnail = None
 
     mime = (media.mime_type or "image/jpeg").lower()
-    disp = "inline" if mime in _SAFE_INLINE_MIMES else "attachment"
+    disp = "inline" if mime in SAFE_INLINE_MIMES else "attachment"
     fname = _safe_filename(media.original_filename, f"img_{media_id}.jpg")
     return Response(
         content=file_bytes,
@@ -428,7 +362,7 @@ async def stream_media(
         raise HTTPException(status_code=502, detail="Could not fetch file from Telegram.")
 
     mime = (media.mime_type or "application/octet-stream").lower()
-    disp = "inline" if mime in _SAFE_INLINE_MIMES else "attachment"
+    disp = "inline" if mime in SAFE_INLINE_MIMES else "attachment"
     fname = _safe_filename(media.original_filename, "file")
     return Response(
         content=file_bytes,
@@ -478,9 +412,7 @@ async def thumb_media(
     ))
     if media.cdn_url and not is_private and not fallback:
         preview = await telegram_photo_response(media.cdn_url)
-        if not adult:
-            return preview
-        return _blurred_preview(preview.body)
+        return await run_in_threadpool(_image_preview, preview.body, adult)
 
     # Telethon fallback — fetch medium thumb from Telegram and resize
     storage = get_storage_provider()
@@ -503,53 +435,29 @@ async def thumb_media(
         log.error("Thumb fetch failed for media %d: %s", media_id, exc)
         raise HTTPException(status_code=502, detail="Could not fetch from Telegram.")
 
-    if adult:
-        return _blurred_preview(file_bytes)
+    return await run_in_threadpool(_image_preview, file_bytes, adult)
 
-    # Try to resize with Pillow if available
+
+def _image_preview(data: bytes, adult: bool) -> Response:
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
     try:
-        import io
-        from PIL import Image as PilImage
-        img = PilImage.open(io.BytesIO(file_bytes))
-        img.thumbnail((480, 480), PilImage.LANCZOS)
-        buf = io.BytesIO()
-        fmt = "JPEG" if img.mode in ("RGB", "L") else "PNG"
-        if img.mode == "RGBA" and fmt == "JPEG":
-            img = img.convert("RGB")
-        img.save(buf, format=fmt, quality=82, optimize=True)
-        out_bytes = buf.getvalue()
-        mime = "image/jpeg" if fmt == "JPEG" else "image/png"
-    except Exception:
-        # Pillow not available or failed — serve original
-        out_bytes = file_bytes
-        mime = media.mime_type or "image/jpeg"
-
-    return Response(
-        content=out_bytes,
-        media_type=mime,
-        headers={
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
-
-
-def _blurred_preview(data: bytes) -> Response:
-    import io
-    from PIL import Image
-
-    try:
-        with Image.open(io.BytesIO(data)) as source:
-            size = source.size
-            source.thumbnail((5, 5))
-            blurred = source.convert("RGB").resize(
-                (160, max(1, min(240, round(160 * size[1] / size[0])))), Image.Resampling.BILINEAR
-            )
+        with Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "GIF", "WEBP", "BMP")) as image:
+            width, height = image.size
+            if width * height > MAX_PREVIEW_PIXELS:
+                raise ValueError("Preview exceeds pixel limit.")
+            image.thumbnail((5, 5) if adult else (480, 480))
+            preview = image.convert("RGB")
+            if adult:
+                preview = preview.resize(
+                    (160, max(1, min(240, round(160 * height / width)))), Image.Resampling.BILINEAR
+                )
             buf = io.BytesIO()
-            blurred.save(buf, "JPEG")
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise HTTPException(502, "Blurred preview unavailable.") from exc
-    return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+            preview.save(buf, "JPEG", quality=82)
+            return Response(buf.getvalue(), media_type="image/jpeg", headers=headers)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        # A fixed one-pixel GIF keeps undecodable input out of the browser.
+        placeholder = bytes.fromhex("47494638396101000100800000808080ffffff2c00000000010001000002024401003b")
+        return Response(placeholder, media_type="image/gif", headers=headers)
 
 
 @router.get("/{media_id}")
